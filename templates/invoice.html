@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <meta charset="utf-8" />
+  <title>Invoice {{ order.code }}</title>
+  <style>
+    @page { size: A4; margin: 16mm; }
+    body { font-family: Helvetica, Arial, sans-serif; color: #374151; font-size: 11px; }
+    .serif { font-family: "Playfair Display", Georgia, serif; }
+    table { width: 100%; border-collapse: collapse; }
+    td { vertical-align: top; }
+    .accent { background: #ffcb00; height: 6px; margin-top: -4mm; }
+    .muted { color: #6b7280; }
+    .label { font-size: 9px; text-transform: uppercase; letter-spacing: 1px; color: #6b7280; }
+    .big { font-size: 15px; font-weight: bold; color: #000; }
+    th { background: #000; color: #fff; text-align: left; padding: 7px 9px; font-size: 10px; text-transform: uppercase; letter-spacing: .5px; }
+    td.cell { padding: 8px 9px; border-bottom: 1px solid #e5e7eb; }
+    .num { text-align: right; white-space: nowrap; }
+    .totrow td { padding: 6px 9px; border-bottom: 1px solid #e5e7eb; }
+    .grand td { background: #ffcb00; font-weight: bold; color: #000; font-size: 13px; border: none; }
+    .stamp { display: inline-block; border: 3px solid #0a8f4d; color: #0a8f4d; padding: 8px 22px; font-weight: bold; font-size: 16px; letter-spacing: 2px; }
+    .stamp.pending { border-color: #bd2949; color: #bd2949; }
+    .meta td { padding: 0; text-align: right; }
+  </style>
+</head>
+<body>
+
+  <!-- Header -->
+  <table class="meta">
+    <tr>
+      <td>
+        <div class="serif big">{{ site.name }}</div>
+        <div class="label" style="margin-top:2px;">{{ site.tagline }}</div>
+        <div class="muted" style="margin-top:8px; font-size:10px;">{{ site.address }} &middot; {{ site.phone }}</div>
+      </td>
+      <td>
+        <table>
+          <tr><td class="label" style="text-align:left; padding-right:24px;">No. Invoice</td><td>{{ order.code }}</td></tr>
+          <tr><td class="label" style="text-align:left; padding-right:24px;">Tanggal</td><td>{{ order.created_at|date:"d M Y" }}</td></tr>
+          <tr><td class="label" style="text-align:left; padding-right:24px;">Status</td><td>{{ order.get_status_display }}</td></tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+
+  <div class="accent"></div>
+
+  <!-- Customer + billing -->
+  <table style="margin-top:8mm;">
+    <tr>
+      <td width="50%">
+        <div class="label">Dikirim kepada</div>
+        <div style="font-weight:bold; color:#000; margin-top:3px;">{{ order.nama }}</div>
+        <div>{{ order.telepon }}</div>
+        {% if order.sekolah %}<div>Sekolah: {{ order.sekolah }}</div>{% endif %}
+        <div class="muted">{{ order.alamat }}</div>
+      </td>
+      <td width="50%">
+        <table style="margin-left:auto; max-width:230px;">
+          <tr><td class="label">Subtotal</td><td class="num">{{ subtotal_str }}</td></tr>
+          <tr><td class="label">Ongkir</td><td class="num">{{ ongkir_str }}</td></tr>
+          <tr><td class="big">Total</td><td class="num big">{{ total_str }}</td></tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+
+  {% if order.catatan %}
+  <div style="margin-top:6mm; background:#f3f4f6; padding:8px 10px;">
+    <span class="label">Catatan</span><br />{{ order.catatan }}
+  </div>
+  {% endif %}
+
+  <!-- Items -->
+  <table style="margin-top:8mm;">
+    <thead>
+      <tr>
+        <th style="width:24px;">No</th>
+        <th>Produk</th>
+        <th>Warna</th>
+        <th>Ukuran</th>
+        <th class="num">Qty</th>
+        <th class="num">Harga</th>
+        <th class="num">Subtotal</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td class="cell">{{ row.no }}</td>
+        <td class="cell">{{ row.name }}</td>
+        <td class="cell">{{ row.color }}</td>
+        <td class="cell">{{ row.size }}</td>
+        <td class="cell num">{{ row.qty }}</td>
+        <td class="cell num">{{ row.unit }}</td>
+        <td class="cell num">{{ row.line }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <!-- Totals -->
+  <table style="margin-top:4mm; max-width:260px; margin-left:auto;">
+    <tr class="totrow"><td>Subtotal</td><td class="num">{{ subtotal_str }}</td></tr>
+    <tr class="totrow"><td>Ongkir</td><td class="num">{{ ongkir_str }}</td></tr>
+    <tr class="grand"><td>Total</td><td class="num">{{ total_str }}</td></tr>
+  </table>
+
+  <!-- Payment stamp -->
+  <div style="margin-top:10mm; text-align:center;">
+    {% if order.status == "PAID" %}
+      <span class="stamp">LUNAS</span>
+      <div class="muted" style="margin-top:6px;">Dibayar pada {{ paid_date }}</div>
+    {% else %}
+      <span class="stamp pending">BELUM DIBAYAR</span>
+      <div class="muted" style="margin-top:6px;">Pembayaran dikonfirmasi oleh admin toko.</div>
+    {% endif %}
+  </div>
+
+  <!-- Footer -->
+  <div style="margin-top:12mm; border-top:1px solid #e5e7eb; padding-top:8px;" class="muted">
+    Dokumen ini merupakan invoice resmi {{ site.name }}. Kode pesanan <b>{{ order.code }}</b> menjadi
+    bukti pembayaran setelah status menunjukkan LUNAS. Terima kasih telah berbelanja di toko kami.
+  </div>
+
+</body>
+</html>

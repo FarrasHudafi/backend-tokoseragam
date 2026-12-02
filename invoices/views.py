@@ -1,0 +1,66 @@
+from django.http import HttpRequest, HttpResponse
+from django.template.loader import render_to_string
+from xhtml2pdf import pisa
+
+
+def _money(value) -> str:
+    try:
+        s = f"{int(value):,}"  # en grouping, then convert to id grouping below
+        return "Rp " + s.replace(",", ".")
+    except (TypeError, ValueError):
+        return "-"
+
+
+# Brand constants — mirror src/lib/site.ts on the frontend.
+SITE = {
+    "name": "Seragam Buah Hati",
+    "tagline": "Toko seragam sekolah",
+    "phone": "082258690288",
+    "address": "Jl. Raya Boulevard No. 45, Jakarta Timur",
+}
+
+
+def invoice_pdf(request: HttpRequest, code: str):
+    # Local import to avoid a circular import with orders.urls at module load time.
+    from orders.models import Order
+
+    order = Order.objects.filter(code__iexact=code).first()
+    if not order:
+        return HttpResponse("Not found", status=404)
+
+    user = request.user
+    allowed = bool(user.is_authenticated and (order.user_id == user.id or user.is_admin()))
+    if not allowed:
+        return HttpResponse("Forbidden", status=403)
+
+    items = list(order.items.all())
+    rows = [
+        {
+            "no": idx + 1,
+            "name": it.name,
+            "color": it.color or "-",
+            "size": it.size or "-",
+            "qty": it.qty,
+            "unit": _money(it.unit_price),
+            "line": _money(it.line_total),
+        }
+        for idx, it in enumerate(items)
+    ]
+
+    context = {
+        "site": SITE,
+        "order": order,
+        "rows": rows,
+        "subtotal_str": _money(order.subtotal),
+        "ongkir_str": _money(order.ongkir) if order.ongkir else "-",
+        "total_str": _money(order.total),
+        "paid_date": order.paid_at.strftime("%d %B %Y") if order.paid_at else "",
+    }
+
+    html = render_to_string("invoice.html", context)
+    response = HttpResponse(content_type="application/pdf")
+    result = pisa.CreatePDF(html, dest=response)  # xhtml2pdf renders the template to PDF bytes
+    if result.err:
+        return HttpResponse("Gagal membuat invoice.", status=500)
+    response["Content-Disposition"] = f'inline; filename="invoice-{order.code}.pdf"'
+    return response

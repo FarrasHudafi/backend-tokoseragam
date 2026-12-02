@@ -1,0 +1,5 @@
+django==5.2.19
+psycopg2-binary==2.9.13
+python-dotenv==1.2.4
+xhtml2pdf==0.2.29
+django-cors-headers==4.9.0

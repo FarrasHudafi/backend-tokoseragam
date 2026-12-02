@@ -1,0 +1,200 @@
+import json
+from datetime import datetime, timezone
+
+from django.db import transaction
+from django.http import HttpRequest, JsonResponse
+from django.views.decorators.csrf import csrf_exempt
+
+from .models import Order, OrderItem
+
+
+def _json_body(request: HttpRequest) -> dict:
+    try:
+        return json.loads(request.body.decode("utf-8") or "{}")
+    except (ValueError, UnicodeDecodeError):
+        return {}
+
+
+def _as_int(value, default=0) -> int:
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_items(raw) -> list[dict]:
+    items = []
+    for it in raw or []:
+        qty = _as_int(it.get("qty"), 1) or 1
+        price = _as_int(it.get("unit_price"))
+        if price <= 0 and it.get("price") is not None:
+            price = _as_int(it.get("price"))
+        items.append(
+            {
+                "product_slug": str(it.get("slug") or it.get("product_slug") or "").strip()[:160],
+                "name": str(it.get("name") or "").strip()[:200] or "(Produk)",
+                "color": str(it.get("color") or "").strip()[:80],
+                "size": str(it.get("size") or "").strip()[:32],
+                "qty": qty,
+                "unit_price": price,
+            }
+        )
+    return items
+
+
+def _item_payload(item: OrderItem) -> dict:
+    return {
+        "id": item.id,
+        "productSlug": item.product_slug,
+        "name": item.name,
+        "color": item.color,
+        "size": item.size,
+        "qty": item.qty,
+        "unitPrice": item.unit_price,
+        "lineTotal": item.line_total,
+    }
+
+
+def _order_payload(order: Order) -> dict:
+    return {
+        "id": order.id,
+        "code": order.code,
+        "status": order.status,
+        "statusLabel": order.get_status_display(),
+        "nama": order.nama,
+        "telepon": order.telepon,
+        "sekolah": order.sekolah,
+        "alamat": order.alamat,
+        "catatan": order.catatan,
+        "subtotal": order.subtotal,
+        "ongkir": order.ongkir,
+        "total": order.total,
+        "paidAt": order.paid_at.isoformat() if order.paid_at else None,
+        "noteAdmin": order.note_admin,
+        "createdAt": order.created_at.isoformat(),
+        "items": [_item_payload(i) for i in order.items.all()],
+    }
+
+
+def _can_access(user, order: Order) -> bool:
+    return user.is_authenticated and (order.user_id == user.id or user.is_admin())
+
+
+# --------------------------------------------------------------------------- customer
+
+
+@csrf_exempt
+def create_order(request: HttpRequest):
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Login diperlukan untuk memesan."}, status=401)
+
+    data = _json_body(request)
+    items = _normalize_items(data.get("items"))
+    nama = str(data.get("nama") or "").strip()
+    telepon = str(data.get("telepon") or "").strip()
+    alamat = str(data.get("alamat") or "").strip()
+    sekolah = str(data.get("sekolah") or "").strip()
+    catatan = str(data.get("catatan") or "").strip()
+
+    if not items:
+        return JsonResponse({"error": "Keranjang kosong."}, status=400)
+    if not (nama and telepon and alamat):
+        return JsonResponse({"error": "Nama, No. HP dan alamat wajib diisi."}, status=400)
+
+    subtotal = sum(i["qty"] * i["unit_price"] for i in items)
+    ongkir_raw = data.get("ongkir")
+    ongkir = _as_int(ongkir_raw) if ongkir_raw not in (None, "") else None
+    total = subtotal + (ongkir or 0)
+
+    with transaction.atomic():
+        order = Order.objects.create(
+            user=request.user, nama=nama, telepon=telepon, sekolah=sekolah,
+            alamat=alamat, catatan=catatan, subtotal=subtotal, ongkir=ongkir, total=total,
+            status=Order.Status.PENDING,
+        )
+        for i in items:
+            OrderItem.objects.create(order=order, **i)
+
+    return JsonResponse({"order": _order_payload(order)}, status=201)
+
+
+@csrf_exempt
+def order_detail(request: HttpRequest, code: str):
+    order = Order.objects.filter(code__iexact=code).first()
+    if not order:
+        return JsonResponse({"error": "Pesanan tidak ditemukan."}, status=404)
+    if not _can_access(request.user, order):
+        return JsonResponse({"error": "Akses ditolak."}, status=403)
+    return JsonResponse({"order": _order_payload(order)})
+
+
+@csrf_exempt
+def my_orders(request: HttpRequest):
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Login diperlukan."}, status=401)
+    qs = Order.objects.filter(user=request.user).prefetch_related("items").order_by("-created_at")
+    return JsonResponse({"orders": [_order_payload(o) for o in qs]})
+
+
+# --------------------------------------------------------------------------- admin
+
+
+def _is_admin(request: HttpRequest) -> bool:
+    return request.user.is_authenticated and request.user.is_admin()
+
+
+@csrf_exempt
+def admin_list(request: HttpRequest):
+    if not _is_admin(request):
+        return JsonResponse({"error": "Hanya admin."}, status=403)
+
+    qs = Order.objects.all().prefetch_related("items").order_by("-created_at")
+    status = request.GET.get("status")
+    from_date = request.GET.get("from")
+    to_date = request.GET.get("to")
+    if status:
+        qs = qs.filter(status=status)
+    if from_date:
+        qs = qs.filter(created_at__date__gte=from_date)
+    if to_date:
+        qs = qs.filter(created_at__date__lte=to_date)
+
+    orders = list(qs)
+    return JsonResponse({"count": len(orders), "orders": [_order_payload(o) for o in orders]})
+
+
+@csrf_exempt
+def admin_update(request: HttpRequest, order_id: int):
+    if not _is_admin(request):
+        return JsonResponse({"error": "Hanya admin."}, status=403)
+    if request.method not in ("PATCH", "POST"):
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    order = Order.objects.filter(id=order_id).first()
+    if not order:
+        return JsonResponse({"error": "Pesanan tidak ditemukan."}, status=404)
+
+    data = _json_body(request)
+
+    if "status" in data:
+        new_status = str(data.get("status")).upper()
+        valid = [s.value for s in Order.Status]
+        if new_status not in valid:
+            return JsonResponse({"error": f"Status tidak valid. Pilihan: {valid}"}, status=400)
+        order.status = new_status
+        # Marking as PAID is what makes the PDF a proof of payment.
+        if new_status == Order.Status.PAID and not order.paid_at:
+            order.paid_at = datetime.now(timezone.utc)
+
+    if "ongkir" in data:
+        raw = data.get("ongkir")
+        order.ongkir = _as_int(raw) if raw not in (None, "") else None
+        order.total = order.subtotal + (order.ongkir or 0)
+
+    if "note_admin" in data:
+        order.note_admin = str(data.get("note_admin"))
+
+    order.save()
+    return JsonResponse({"order": _order_payload(order)})
