@@ -1,11 +1,11 @@
 import json
 
-from django.contrib.auth import authenticate, login, logout
+from django.contrib.auth import authenticate, login, logout as auth_logout
 from django.db.models import Q
 from django.http import HttpRequest, JsonResponse
-from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.csrf import ensure_csrf_cookie
 
-from .models import ApiToken, User
+from .models import User
 
 
 def _json_body(request: HttpRequest) -> dict:
@@ -26,7 +26,13 @@ def _user_payload(user: User) -> dict:
     }
 
 
-@csrf_exempt
+@ensure_csrf_cookie
+def csrf_token_view(request: HttpRequest):
+    if request.method != "GET":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+    return JsonResponse({"ok": True})
+
+
 def register(request: HttpRequest):
     if request.method != "POST":
         return JsonResponse({"error": "Method not allowed"}, status=405)
@@ -52,12 +58,10 @@ def register(request: HttpRequest):
         username=email, email=email, password=password, first_name=first, last_name=last,
         role=User.Role.CUSTOMER,
     )
-    login(request, user)  # also works for in-browser flows (admin, etc.)
-    token = ApiToken.issue(user)
-    return JsonResponse({"user": _user_payload(user), "token": token}, status=201)
+    login(request, user)
+    return JsonResponse({"user": _user_payload(user)}, status=201)
 
 
-@csrf_exempt
 def login_view(request: HttpRequest):
     if request.method != "POST":
         return JsonResponse({"error": "Method not allowed"}, status=405)
@@ -71,18 +75,20 @@ def login_view(request: HttpRequest):
         return JsonResponse({"error": "Email atau password salah."}, status=401)
 
     login(request, user)
-    token = ApiToken.issue(user)
-    return JsonResponse({"user": _user_payload(user), "token": token})
+    return JsonResponse({"user": _user_payload(user)})
 
 
-@csrf_exempt
-def logout(request: HttpRequest):
-    logout(request)
+def logout_view(request: HttpRequest):
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+    auth_logout(request)
     return JsonResponse({"ok": True})
 
 
-@csrf_exempt
+@ensure_csrf_cookie
 def me(request: HttpRequest):
+    if request.method != "GET":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
     if not request.user.is_authenticated:
         return JsonResponse({"error": "Not authenticated"}, status=401)
     return JsonResponse({"user": _user_payload(request.user)})

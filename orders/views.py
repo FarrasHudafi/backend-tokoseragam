@@ -3,7 +3,6 @@ from datetime import datetime, timezone
 
 from django.db import transaction
 from django.http import HttpRequest, JsonResponse
-from django.views.decorators.csrf import csrf_exempt
 
 from .models import Order, OrderItem
 
@@ -83,7 +82,6 @@ def _can_access(user, order: Order) -> bool:
 # --------------------------------------------------------------------------- customer
 
 
-@csrf_exempt
 def create_order(request: HttpRequest):
     if request.method != "POST":
         return JsonResponse({"error": "Method not allowed"}, status=405)
@@ -120,7 +118,6 @@ def create_order(request: HttpRequest):
     return JsonResponse({"order": _order_payload(order)}, status=201)
 
 
-@csrf_exempt
 def order_detail(request: HttpRequest, code: str):
     order = Order.objects.filter(code__iexact=code).first()
     if not order:
@@ -130,7 +127,6 @@ def order_detail(request: HttpRequest, code: str):
     return JsonResponse({"order": _order_payload(order)})
 
 
-@csrf_exempt
 def my_orders(request: HttpRequest):
     if not request.user.is_authenticated:
         return JsonResponse({"error": "Login diperlukan."}, status=401)
@@ -145,7 +141,6 @@ def _is_admin(request: HttpRequest) -> bool:
     return request.user.is_authenticated and request.user.is_admin()
 
 
-@csrf_exempt
 def admin_list(request: HttpRequest):
     if not _is_admin(request):
         return JsonResponse({"error": "Hanya admin."}, status=403)
@@ -165,7 +160,6 @@ def admin_list(request: HttpRequest):
     return JsonResponse({"count": len(orders), "orders": [_order_payload(o) for o in orders]})
 
 
-@csrf_exempt
 def admin_update(request: HttpRequest, order_id: int):
     if not _is_admin(request):
         return JsonResponse({"error": "Hanya admin."}, status=403)

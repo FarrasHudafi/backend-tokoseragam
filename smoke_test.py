@@ -3,11 +3,8 @@
 Run from backend/ with the venv python:
     .venv\\Scripts\\python.exe smoke_test.py
 
-Exercises: health, customer register -> token, create order (bearer),
-admin marks it PAID, and renders the invoice PDF to samples/.
-
-Each request uses a fresh Client() so we exercise the Bearer-token path
-(the mechanism the Next.js frontend uses) without session bleed.
+Exercises: health, CSRF rejection, customer register -> HttpOnly session cookie,
+create order, logout clearing session, admin marks order PAID, and invoice PDF.
 """
 import os
 
@@ -26,12 +23,18 @@ ADMIN_EMAIL = "admin@seragambuahhati.id"
 
 
 def fresh():
-    return Client()
+    return Client(enforce_csrf_checks=True)
 
 
-def jpost(path, obj, auth=None):
-    c = fresh()
-    return c.post(path, data=json.dumps(obj), content_type="application/json", headers=auth or {})
+def csrf_headers(client: Client) -> dict[str, str]:
+    r = client.get("/api/auth/csrf")
+    assert r.status_code == 200, f"csrf endpoint failed: {r.status_code}"
+    assert "csrftoken" in client.cookies, "csrftoken cookie not set"
+    return {"X-CSRFToken": client.cookies["csrftoken"].value}
+
+
+def jpost(client: Client, path: str, obj: dict, headers: dict | None = None):
+    return client.post(path, data=json.dumps(obj), content_type="application/json", headers=headers or {})
 
 
 def main():
@@ -43,23 +46,35 @@ def main():
     print(f"[{r.status_code}] GET /api/health -> {r.content.decode()}")
     assert r.status_code == 200, "health failed"
 
-    # 2. register a customer and get its bearer token (isolated client)
+    # 2. CSRF protection check: POST without CSRF token must be rejected
     email = f"customer_{os.getpid()}@example.com"
-    r = jpost("/api/auth/register", {"name": "Budi Santoso", "email": email, "password": "customer123"})
-    print(f"[{r.status_code}] POST /api/auth/register")
+    r = jpost(fresh(), "/api/auth/register", {"name": "Budi Santoso", "email": email, "password": "customer123"})
+    assert r.status_code == 403, f"expected 403 without CSRF token, got {r.status_code}"
+    print(f"[{r.status_code}] POST /api/auth/register (no CSRF) -> correctly rejected")
+
+    # 3. register a customer and get HttpOnly session cookie
+    cust = fresh()
+    r = jpost(
+        cust,
+        "/api/auth/register",
+        {"name": "Budi Santoso", "email": email, "password": "customer123"},
+        headers=csrf_headers(cust),
+    )
+    print(f"[{r.status_code}] POST /api/auth/register (with CSRF)")
     assert r.status_code == 201, f"register failed: {r.content.decode()}"
     body = r.json()
-    token = body["token"]
-    cust_auth = {"Authorization": f"Bearer {token}"}
-    print(f"  customer={body['user']['name']} role={body['user']['role']}; got bearer token")
+    assert "token" not in body, "unexpected token in response body"
+    assert cust.cookies["sessionid"]["httponly"], "sessionid cookie must be HttpOnly"
+    print(f"  customer={body['user']['name']} role={body['user']['role']}; got HttpOnly sessionid")
 
     # unauthenticated access (fresh client, no session) should be rejected
     r = fresh().get("/api/orders/me")
     assert r.status_code == 401, f"expected 401 for /me without auth, got {r.status_code}"
     print(f"[{r.status_code}] GET /api/orders/me (no auth) -> correctly rejected")
 
-    # 3. create an order via bearer token
+    # 4. create an order via session cookie + CSRF
     r = jpost(
+        cust,
         "/api/orders/",
         {
             "nama": "Budi Santoso",
@@ -74,35 +89,45 @@ def main():
                  "color": "Biru", "size": "M", "qty": 2, "unit_price": 85000},
             ],
         },
-        auth=cust_auth,
+        headers=csrf_headers(cust),
     )
-    print(f"[{r.status_code}] POST /api/orders/ (with bearer)")
+    print(f"[{r.status_code}] POST /api/orders/ (with session + CSRF)")
     assert r.status_code == 201, f"create order failed: {r.content.decode()}"
     order = r.json()["order"]
     code = order["code"]
     order_id = order["id"]
     print(f"  order={code} subtotal=Rp{order['subtotal']:,} status={order['status']}")
 
-    # 4. customer reads own order + downloads the (pending) invoice PDF
-    c = fresh()
-    r = c.get(f"/api/orders/{code}/invoice.pdf", headers=cust_auth)
+    # 5. customer downloads the (pending) invoice PDF via session cookie (no ?token=)
+    r = cust.get(f"/api/orders/{code}/invoice.pdf")
     assert r.status_code == 200, f"invoice (pending) failed: {r.status_code}"
     pending_pdf = outdir / f"invoice-{code}-PENDING.pdf"
     pending_pdf.write_bytes(r.content)
     print(f"[{r.status_code}] GET invoice ({code}) PENDING -> saved {pending_pdf.name} ({len(r.content)} bytes)")
 
-    # 5. admin marks it PAID, then the PDF becomes proof of payment (LUNAS)
+    # 6. customer logout clears session
+    r = jpost(cust, "/api/auth/logout", {}, headers=csrf_headers(cust))
+    assert r.status_code == 200, f"logout failed: {r.status_code}"
+    r = cust.get("/api/orders/me")
+    assert r.status_code == 401, f"expected 401 after logout, got {r.status_code}"
+    print(f"[{r.status_code}] GET /api/orders/me (after logout) -> session cleared")
+
+    # 7. admin marks it PAID, then the PDF becomes proof of payment (LUNAS)
     from accounts.models import User
 
     admin = User.objects.get(username=ADMIN_EMAIL)
-    admin_auth = {"Authorization": f"Bearer {admin.api_token.token}"}
-    r = fresh().patch(f"/api/orders/admin/{order_id}/", data=json.dumps({"status": "PAID", "ongkir": 0}),
-                      content_type="application/json", headers=admin_auth)
+    admin_client = fresh()
+    admin_client.force_login(admin)
+    r = admin_client.patch(
+        f"/api/orders/admin/{order_id}/",
+        data=json.dumps({"status": "PAID", "ongkir": 0}),
+        content_type="application/json",
+        headers=csrf_headers(admin_client),
+    )
     print(f"[{r.status_code}] PATCH /api/orders/admin/{order_id}/ (mark PAID)")
     assert r.status_code == 200, f"admin update failed: {r.content.decode()}"
 
-    c = fresh()
-    r = c.get(f"/api/orders/{code}/invoice.pdf", headers=admin_auth)
+    r = admin_client.get(f"/api/orders/{code}/invoice.pdf")
     assert r.status_code == 200, "invoice (paid) failed"
     paid_pdf = outdir / f"invoice-{code}-PAID.pdf"
     paid_pdf.write_bytes(r.content)

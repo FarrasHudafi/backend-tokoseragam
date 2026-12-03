@@ -1,10 +1,10 @@
 from django.core.management.base import BaseCommand
 
-from accounts.models import ApiToken, User
+from accounts.models import User
 
 
 class Command(BaseCommand):
-    help = "Create (or promote) the first top-level admin account and print its bearer token."
+    help = "Create (or promote) the first top-level admin account."
 
     def add_arguments(self, parser):
         parser.add_argument("email")
@@ -27,7 +27,5 @@ class Command(BaseCommand):
             user.set_password(opts["password"])
             user.save(update_fields=["password"])
 
-        token = ApiToken.issue(user)
         self.stdout.write(self.style.SUCCESS(f"{'Created' if created else 'Updated'} admin '{email}'"))
-        self.stdout.write(f"  Login: http://localhost:8000/admin/")
-        self.stdout.write(f"  Bearer token: {token}")
+        self.stdout.write("  Login: http://localhost:8000/admin/")

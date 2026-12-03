@@ -60,8 +60,6 @@ MIDDLEWARE = [
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
-    # Resolve request.user from a `Authorization: Bearer <token>` header when there is no session.
-    "accounts.middleware.TokenAuthMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
@@ -101,10 +99,42 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
-# CORS — the Next.js frontend calls these JSON endpoints cross-origin with an
-# Authorization header, so no credentials/cookies are required.
-CORS_ALLOW_CREDENTIALS = False
+# Session & CSRF cookies — HttpOnly session cookie authenticated through the same-origin
+# Next.js proxy (or explicit CORS origins with credentials).
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = "Lax"
+SESSION_COOKIE_SECURE = not DEBUG
+
+CSRF_COOKIE_HTTPONLY = False  # frontend reads `csrftoken` cookie to attach `X-CSRFToken`
+CSRF_COOKIE_SAMESITE = "Lax"
+CSRF_COOKIE_SECURE = not DEBUG
+
+_cors_origins = [
+    o.strip()
+    for o in os.environ.get("CORS_ORIGIN", "http://localhost:3000").split(",")
+    if o.strip()
+]
+
+CORS_ALLOW_CREDENTIALS = True
 if DEBUG:
-    CORS_ALLOW_ALL_ORIGINS = True
+    CORS_ALLOWED_ORIGIN_REGEXES = [
+        r"^https?://localhost(:\d+)?$",
+        r"^https?://127\.0\.0\.1(:\d+)?$",
+        r"^https://.*\.ngrok-free\.(dev|app)$",
+        r"^https://.*\.ngrok\.io$",
+    ]
+    CSRF_TRUSTED_ORIGINS = list(
+        dict.fromkeys(
+            _cors_origins
+            + [
+                "http://localhost:3000",
+                "http://127.0.0.1:3000",
+                "https://*.ngrok-free.dev",
+                "https://*.ngrok-free.app",
+                "https://*.ngrok.io",
+            ]
+        )
+    )
 else:
-    CORS_ALLOWED_ORIGINS = [o.strip() for o in os.environ.get("CORS_ORIGIN", "http://localhost:3000").split(",") if o.strip()]
+    CORS_ALLOWED_ORIGINS = _cors_origins
+    CSRF_TRUSTED_ORIGINS = _cors_origins

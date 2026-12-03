@@ -1,18 +1,34 @@
 """Preview the WA message that will be generated for a real order."""
+import http.cookiejar
 import json
+import os
+import urllib.parse
 import urllib.request
 
-ADMIN_TOKEN = "Y5XH00NkFc0EH_xaMHsnEt-QGSBCDJHCbWpYT-Mtryw"
+BASE = os.environ.get("API_BASE", "http://localhost:8000")
+ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "admin@seragambuahhati.id")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 
-def fetch(url: str, token: str | None = None) -> dict:
-    req = urllib.request.Request(url)
-    if token:
-        req.add_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(req) as resp:
-        return json.loads(resp.read())
+if not ADMIN_PASSWORD:
+    raise SystemExit("Set ADMIN_PASSWORD env var before running preview_wa.py")
+
+jar = http.cookiejar.CookieJar()
+opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+opener.open(f"{BASE}/api/auth/csrf").read()
+csrf = next(c.value for c in jar if c.name == "csrftoken")
+
+login_req = urllib.request.Request(
+    f"{BASE}/api/auth/login",
+    data=json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode(),
+    method="POST",
+    headers={"Content-Type": "application/json", "X-CSRFToken": csrf, "Origin": BASE},
+)
+opener.open(login_req).read()
 
 # Get a real order (prefer one with multiple items)
-d = fetch("http://localhost:8000/api/orders/admin/", ADMIN_TOKEN)
+with opener.open(f"{BASE}/api/orders/admin/") as resp:
+    d = json.loads(resp.read())
 orders = d["orders"]
 order = next((o for o in orders if len(o["items"]) >= 2), orders[0]) if orders else None
 
