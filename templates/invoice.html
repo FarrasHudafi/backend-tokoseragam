@@ -18,8 +18,9 @@
     .num { text-align: right; white-space: nowrap; }
     .totrow td { padding: 6px 9px; border-bottom: 1px solid #e5e7eb; }
     .grand td { background: #ffcb00; font-weight: bold; color: #000; font-size: 13px; border: none; }
-    .stamp { display: inline-block; border: 3px solid #0a8f4d; color: #0a8f4d; padding: 8px 22px; font-weight: bold; font-size: 16px; letter-spacing: 2px; line-height: 1; vertical-align: middle; }
-    .stamp.pending { border-color: #bd2949; color: #bd2949; }
+    table.stamp-box { width: auto; margin: 0 auto; }
+    td.stamp { border: 3px solid #0a8f4d; color: #0a8f4d; padding: 11px 22px 8px 22px; font-weight: bold; font-size: 16px; line-height: 1; text-align: center; vertical-align: middle; }
+    td.stamp.pending { border-color: #bd2949; color: #bd2949; }
     .meta td { padding: 0; text-align: right; }
   </style>
 </head>
@@ -110,10 +111,10 @@
   <!-- Payment stamp -->
   <div style="margin-top:10mm; text-align:center;">
     {% if order.status == "PAID" %}
-      <span class="stamp">LUNAS</span>
+      <table class="stamp-box"><tr><td class="stamp">LUNAS</td></tr></table>
       <div class="muted" style="margin-top:6px;">Dibayar pada {{ paid_date }}</div>
     {% else %}
-      <span class="stamp pending">BELUM DIBAYAR</span>
+      <table class="stamp-box"><tr><td class="stamp pending">BELUM DIBAYAR</td></tr></table>
       <div class="muted" style="margin-top:6px;">Pembayaran dikonfirmasi oleh admin toko.</div>
     {% endif %}
   </div>
