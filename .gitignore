@@ -12,3 +12,7 @@ venv/
 
 # Build artifacts
 staticfiles/
+
+# User-uploaded media (product images). Regenerate via `manage.py seed_catalog`,
+# or populated at runtime by the admin upload endpoint — never commit these.
+media/

@@ -62,6 +62,7 @@ INSTALLED_APPS = [
     "accounts",
     "orders",
     "invoices",
+    "products",
 ]
 
 MIDDLEWARE = [
@@ -109,6 +110,14 @@ USE_TZ = True
 
 STATIC_URL = "static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
+
+# Media (user-uploaded product images). Files live on disk under MEDIA_ROOT;
+# the database stores only the reference (see products.models.ProductImage).
+# Storefront images are served through the /api/products/images/<id>/ endpoint
+# so they flow via the same-origin Next.js proxy; MEDIA_URL is kept for direct
+# access in development and for the Django admin preview.
+MEDIA_URL = "media/"
+MEDIA_ROOT = BASE_DIR / "media"
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
