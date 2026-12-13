@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from django.http import HttpRequest, HttpResponse
 from django.template.loader import render_to_string
 from xhtml2pdf import pisa
@@ -18,6 +20,13 @@ SITE = {
     "phone": "082258690288",
     "address": "Jl. Raya Boulevard No. 45, Jakarta Timur",
 }
+
+# Logo wordmark (SVG) untuk header invoice. xhtml2pdf merender SVG lewat svglib;
+# direferensikan sebagai file: URI absolut agar resolusinya tidak bergantung
+# pada CWD proses server.
+LOGO_URI = (
+    Path(__file__).resolve().parent.parent / "static" / "images" / "logo-buah-hati.svg"
+).as_uri()
 
 
 def invoice_pdf(request: HttpRequest, code: str):
@@ -48,6 +57,7 @@ def invoice_pdf(request: HttpRequest, code: str):
 
     context = {
         "site": SITE,
+        "logo_uri": LOGO_URI,
         "order": order,
         "rows": rows,
         "subtotal_str": _money(order.subtotal),
