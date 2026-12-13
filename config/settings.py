@@ -114,6 +114,11 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # Session & CSRF cookies — HttpOnly session cookie authenticated through the same-origin
 # Next.js proxy (or explicit CORS origins with credentials).
+# Sliding session: jendela umur sesi dihitung dari terakhir kali user AKTIF, bukan
+# dari waktu login. Tiap request yang sah memperpanjang umur sesi — cookie sesi dan
+# baris django_session.expire_date dua-duanya di-refresh oleh Django.
+SESSION_COOKIE_AGE = 60 * 60 * 24 * 14  # anggur 14 hari -> logout
+SESSION_SAVE_EVERY_REQUEST = True  # perpanjang jendela tiap request aktif
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"
 SESSION_COOKIE_SECURE = not DEBUG
