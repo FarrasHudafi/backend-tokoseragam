@@ -25,13 +25,12 @@ def invoice_pdf(request: HttpRequest, code: str):
     from orders.models import Order
 
     order = Order.objects.filter(code__iexact=code).first()
-    if not order:
-        return HttpResponse("Not found", status=404)
-
     user = request.user
-    allowed = bool(user.is_authenticated and (order.user_id == user.id or user.is_admin()))
+    allowed = bool(order and user.is_authenticated and (order.user_id == user.id or user.is_admin()))
+    # Anti-enumeration: unknown codes and codes belonging to someone else both
+    # get the same 404 — a separate "Forbidden" would confirm the code exists.
     if not allowed:
-        return HttpResponse("Forbidden", status=403)
+        return HttpResponse("Not found", status=404)
 
     items = list(order.items.all())
     rows = [

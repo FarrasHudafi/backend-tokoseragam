@@ -5,6 +5,7 @@ from django.db import transaction
 from django.http import HttpRequest, JsonResponse
 
 from .models import Order, OrderItem
+from .pricing import catalog_price
 
 
 def _json_body(request: HttpRequest) -> dict:
@@ -21,24 +22,37 @@ def _as_int(value, default=0) -> int:
         return default
 
 
-def _normalize_items(raw) -> list[dict]:
+def _normalize_items(raw):
+    """Build order items from the request payload.
+
+    Product names and prices always come from the server-side catalogue
+    (``pricing.CATALOG_PRICES``); whatever the client sends for those fields is
+    ignored. Returns ``(items, error)`` where ``error`` describes the first
+    invalid item so the caller can reject the whole order.
+    """
     items = []
     for it in raw or []:
+        if not isinstance(it, dict):
+            return [], "Format item pesanan tidak valid."
         qty = _as_int(it.get("qty"), 1) or 1
-        price = _as_int(it.get("unit_price"))
-        if price <= 0 and it.get("price") is not None:
-            price = _as_int(it.get("price"))
+        if qty > 1000:
+            return [], "Maksimal 1.000 pcs per produk dalam satu pesanan."
+        slug = str(it.get("slug") or it.get("product_slug") or "").strip()[:160]
+        entry = catalog_price(slug) if slug else None
+        if entry is None:
+            return [], f"Produk tidak dikenal: {slug or '(tanpa slug)'}."
+        name, price = entry
         items.append(
             {
-                "product_slug": str(it.get("slug") or it.get("product_slug") or "").strip()[:160],
-                "name": str(it.get("name") or "").strip()[:200] or "(Produk)",
+                "product_slug": slug,
+                "name": name,
                 "color": str(it.get("color") or "").strip()[:80],
                 "size": str(it.get("size") or "").strip()[:32],
                 "qty": qty,
                 "unit_price": price,
             }
         )
-    return items
+    return items, None
 
 
 def _item_payload(item: OrderItem) -> dict:
@@ -89,22 +103,25 @@ def create_order(request: HttpRequest):
         return JsonResponse({"error": "Login diperlukan untuk memesan."}, status=401)
 
     data = _json_body(request)
-    items = _normalize_items(data.get("items"))
+    items, item_error = _normalize_items(data.get("items"))
     nama = str(data.get("nama") or "").strip()
     telepon = str(data.get("telepon") or "").strip()
     alamat = str(data.get("alamat") or "").strip()
     sekolah = str(data.get("sekolah") or "").strip()
     catatan = str(data.get("catatan") or "").strip()
 
+    if item_error:
+        return JsonResponse({"error": item_error}, status=400)
     if not items:
         return JsonResponse({"error": "Keranjang kosong."}, status=400)
     if not (nama and telepon and alamat):
         return JsonResponse({"error": "Nama, No. HP dan alamat wajib diisi."}, status=400)
 
+    # Harga & nama produk selalu dari katalog server; ongkir hanya bisa diset
+    # oleh admin saat konfirmasi (lihat admin_update), bukan dari klien.
     subtotal = sum(i["qty"] * i["unit_price"] for i in items)
-    ongkir_raw = data.get("ongkir")
-    ongkir = _as_int(ongkir_raw) if ongkir_raw not in (None, "") else None
-    total = subtotal + (ongkir or 0)
+    ongkir = None
+    total = subtotal
 
     with transaction.atomic():
         order = Order.objects.create(
@@ -120,10 +137,10 @@ def create_order(request: HttpRequest):
 
 def order_detail(request: HttpRequest, code: str):
     order = Order.objects.filter(code__iexact=code).first()
-    if not order:
+    # Anti-enumeration: a code that exists but belongs to someone else must look
+    # identical to a code that does not exist (same status, same message).
+    if not order or not _can_access(request.user, order):
         return JsonResponse({"error": "Pesanan tidak ditemukan."}, status=404)
-    if not _can_access(request.user, order):
-        return JsonResponse({"error": "Akses ditolak."}, status=403)
     return JsonResponse({"order": _order_payload(order)})
 
 

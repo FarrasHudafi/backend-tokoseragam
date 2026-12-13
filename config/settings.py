@@ -10,8 +10,19 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Load local .env (if present). Real deployments may provide these via the environment.
 dotenv.load_dotenv(BASE_DIR / ".env")
 
-SECRET_KEY = os.environ.get("SECRET_KEY", "dev-insecure-secret-change-me")
-DEBUG = os.environ.get("DEBUG", "True").lower() in ("1", "true", "yes")
+# Fail-closed: tanpa SECRET_KEY eksplisit, server menolak jalan di mode
+# non-debug daripada memakai kunci default yang sudah diketahui publik.
+SECRET_KEY = os.environ.get("SECRET_KEY", "")
+DEBUG = os.environ.get("DEBUG", "False").lower() in ("1", "true", "yes")
+
+if not SECRET_KEY:
+    if DEBUG:
+        SECRET_KEY = "dev-insecure-secret-change-me"  # hanya untuk pengembangan lokal
+    else:
+        raise RuntimeError(
+            "SECRET_KEY belum diset. Isi variabel SECRET_KEY di environment "
+            "atau backend/.env sebelum menjalankan tanpa DEBUG."
+        )
 
 if DEBUG:
     ALLOWED_HOSTS = ["*"]
@@ -86,7 +97,9 @@ WSGI_APPLICATION = "config.wsgi.application"
 AUTH_USER_MODEL = "accounts.User"
 
 AUTH_PASSWORD_VALIDATORS = [
-    {"NAME": "django.contrib.auth.password_validation.MinimumLengthValidator", "OPTIONS": {"min_length": 6}},
+    {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
+    {"NAME": "django.contrib.auth.password_validation.MinimumLengthValidator", "OPTIONS": {"min_length": 8}},
+    {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
 ]
 
 LANGUAGE_CODE = "id-id"
@@ -109,9 +122,23 @@ CSRF_COOKIE_HTTPONLY = False  # frontend reads `csrftoken` cookie to attach `X-C
 CSRF_COOKIE_SAMESITE = "Lax"
 CSRF_COOKIE_SECURE = not DEBUG
 
+# Transport security — only enforced in production (DEBUG=False).
+if not DEBUG:
+    SECURE_SSL_REDIRECT = True
+    SECURE_HSTS_SECONDS = 31_536_000  # 1 year
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+
 _cors_origins = [
     o.strip()
     for o in os.environ.get("CORS_ORIGIN", "http://localhost:3000").split(",")
+    if o.strip()
+]
+
+# Extra trusted origins (mis. tunnel ngrok untuk demo) harus disebut eksplisit
+# lewat environment — tidak ada pola wildcard.
+_extra_trusted_origins = [
+    o.strip()
+    for o in os.environ.get("EXTRA_TRUSTED_ORIGINS", "").split(",")
     if o.strip()
 ]
 
@@ -120,8 +147,6 @@ if DEBUG:
     CORS_ALLOWED_ORIGIN_REGEXES = [
         r"^https?://localhost(:\d+)?$",
         r"^https?://127\.0\.0\.1(:\d+)?$",
-        r"^https://.*\.ngrok-free\.(dev|app)$",
-        r"^https://.*\.ngrok\.io$",
     ]
     CSRF_TRUSTED_ORIGINS = list(
         dict.fromkeys(
@@ -129,12 +154,10 @@ if DEBUG:
             + [
                 "http://localhost:3000",
                 "http://127.0.0.1:3000",
-                "https://*.ngrok-free.dev",
-                "https://*.ngrok-free.app",
-                "https://*.ngrok.io",
             ]
+            + _extra_trusted_origins
         )
     )
 else:
     CORS_ALLOWED_ORIGINS = _cors_origins
-    CSRF_TRUSTED_ORIGINS = _cors_origins
+    CSRF_TRUSTED_ORIGINS = list(dict.fromkeys(_cors_origins + _extra_trusted_origins))
