@@ -85,6 +85,7 @@ def _order_payload(order: Order) -> dict:
         "paidAt": order.paid_at.isoformat() if order.paid_at else None,
         "noteAdmin": order.note_admin,
         "createdAt": order.created_at.isoformat(),
+        "updatedAt": order.updated_at.isoformat(),
         "items": [_item_payload(i) for i in order.items.all()],
     }
 
@@ -189,6 +190,20 @@ def admin_update(request: HttpRequest, order_id: int):
 
     data = _json_body(request)
 
+    if "ongkir" in data:
+        raw = data.get("ongkir")
+        if raw in (None, ""):
+            order.ongkir = None
+        else:
+            try:
+                val = int(raw)
+            except (TypeError, ValueError):
+                return JsonResponse({"error": "Nominal ongkir tidak valid."}, status=400)
+            if val < 0:
+                return JsonResponse({"error": "Nominal ongkir tidak boleh negatif."}, status=400)
+            order.ongkir = val
+        order.total = order.subtotal + (order.ongkir or 0)
+
     if "status" in data:
         new_status = str(data.get("status")).upper()
         valid = [s.value for s in Order.Status]
@@ -196,13 +211,18 @@ def admin_update(request: HttpRequest, order_id: int):
             return JsonResponse({"error": f"Status tidak valid. Pilihan: {valid}"}, status=400)
         order.status = new_status
         # Marking as PAID is what makes the PDF a proof of payment.
-        if new_status == Order.Status.PAID and not order.paid_at:
-            order.paid_at = datetime.now(timezone.utc)
+        if new_status == Order.Status.PAID:
+            if order.ongkir is None:
+                order.ongkir = 0
+                order.total = order.subtotal
+            if not order.paid_at:
+                order.paid_at = datetime.now(timezone.utc)
 
-    if "ongkir" in data:
-        raw = data.get("ongkir")
-        order.ongkir = _as_int(raw) if raw not in (None, "") else None
-        order.total = order.subtotal + (order.ongkir or 0)
+    if order.status == Order.Status.CONFIRMED and order.ongkir is None:
+        return JsonResponse(
+            {"error": "Ongkir wajib diisi (isi 0 jika gratis ongkir) sebelum mengonfirmasi pesanan."},
+            status=400,
+        )
 
     if "note_admin" in data:
         order.note_admin = str(data.get("note_admin"))

@@ -61,7 +61,7 @@
         <table style="margin-left:auto; max-width:230px;">
           <tr><td class="label">Subtotal</td><td class="num">{{ subtotal_str }}</td></tr>
           <tr><td class="label">Ongkir</td><td class="num">{{ ongkir_str }}</td></tr>
-          <tr><td class="big">Total</td><td class="num big">{{ total_str }}</td></tr>
+          <tr><td class="big">{% if ongkir_pending %}Total*{% else %}Total{% endif %}</td><td class="num big">{{ total_str }}</td></tr>
         </table>
       </td>
     </tr>
@@ -105,8 +105,13 @@
   <table style="margin-top:4mm; max-width:260px; margin-left:auto;">
     <tr class="totrow"><td>Subtotal</td><td class="num">{{ subtotal_str }}</td></tr>
     <tr class="totrow"><td>Ongkir</td><td class="num">{{ ongkir_str }}</td></tr>
-    <tr class="grand"><td>Total</td><td class="num">{{ total_str }}</td></tr>
+    <tr class="grand"><td>{% if ongkir_pending %}Total Sementara*{% else %}Total{% endif %}</td><td class="num">{{ total_str }}</td></tr>
   </table>
+  {% if ongkir_pending %}
+  <div class="muted" style="margin-top:4px; text-align:right; font-size:9px;">
+    *Belum termasuk ongkos kirim (menunggu konfirmasi admin).
+  </div>
+  {% endif %}
 
   <!-- Payment stamp -->
   <div style="margin-top:10mm; text-align:center;">

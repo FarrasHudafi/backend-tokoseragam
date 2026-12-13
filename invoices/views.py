@@ -55,13 +55,21 @@ def invoice_pdf(request: HttpRequest, code: str):
         for idx, it in enumerate(items)
     ]
 
+    if order.ongkir is None:
+        ongkir_str = "Menunggu konfirmasi"
+    elif order.ongkir == 0:
+        ongkir_str = "Gratis"
+    else:
+        ongkir_str = _money(order.ongkir)
+
     context = {
         "site": SITE,
         "logo_uri": LOGO_URI,
         "order": order,
         "rows": rows,
         "subtotal_str": _money(order.subtotal),
-        "ongkir_str": _money(order.ongkir) if order.ongkir else "-",
+        "ongkir_str": ongkir_str,
+        "ongkir_pending": order.ongkir is None,
         "total_str": _money(order.total),
         "paid_date": order.paid_at.strftime("%d %B %Y") if order.paid_at else "",
     }
