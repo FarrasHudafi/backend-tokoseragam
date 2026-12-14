@@ -2,7 +2,7 @@
 
 Mirrors the former frontend catalogue (toko-seragam/src/data/catalog.ts). Each
 product lists its images as ``(color_name, public_relative_path)`` pairs; the
-seed command copies those files from ``toko-seragam/public`` into MEDIA_ROOT and
+seed command copies those files from ``backend/seed-assets`` into MEDIA_ROOT and
 creates ``ProductImage`` rows.
 
 Image sources merged here:
