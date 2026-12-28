@@ -71,6 +71,8 @@ def _item_payload(item: OrderItem) -> dict:
 def _order_payload(order: Order) -> dict:
     return {
         "id": order.id,
+        "userId": order.user_id,
+        "userEmail": order.user.email if order.user_id else "",
         "code": order.code,
         "status": order.status,
         "statusLabel": order.get_status_display(),
@@ -163,7 +165,7 @@ def admin_list(request: HttpRequest):
     if not _is_admin(request):
         return JsonResponse({"error": "Hanya admin."}, status=403)
 
-    qs = Order.objects.all().prefetch_related("items").order_by("-created_at")
+    qs = Order.objects.select_related("user").prefetch_related("items").order_by("-created_at")
     status = request.GET.get("status")
     from_date = request.GET.get("from")
     to_date = request.GET.get("to")

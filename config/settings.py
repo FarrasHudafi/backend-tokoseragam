@@ -1,7 +1,7 @@
 """Django settings for the Toko Seragam (Buah Hati) backend."""
 import os
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import dotenv
 
@@ -27,20 +27,47 @@ if not SECRET_KEY:
 if DEBUG:
     ALLOWED_HOSTS = ["*"]
 else:
-    ALLOWED_HOSTS = [h.strip() for h in os.environ.get("ALLOWED_HOSTS", "localhost,127.0.0.1").split(",") if h.strip()]
+    ALLOWED_HOSTS = [
+        h.strip()
+        for h in os.environ.get("ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
+        if h.strip()
+    ]
+    _render_host = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip()
+    if _render_host and _render_host not in ALLOWED_HOSTS:
+        ALLOWED_HOSTS.append(_render_host)
 
 
 def _db_from_url(url: str) -> dict:
-    """Parse a postgres:// connection string into Django DATABASES config."""
+    """Parse a postgres:// or postgresql:// URL (including Neon SSL params)."""
     p = urlparse(url)
-    return {
+    host = p.hostname or "localhost"
+    qs = parse_qs(p.query)
+
+    options: dict[str, str] = {}
+    for key in ("sslmode", "channel_binding", "connect_timeout", "options"):
+        vals = qs.get(key)
+        if vals and vals[0]:
+            options[key] = vals[0]
+
+    # Remote Postgres providers (Neon, Supabase, Aiven, Render) require SSL.
+    if host not in ("localhost", "127.0.0.1") and "sslmode" not in options:
+        options["sslmode"] = "require"
+
+    is_pooler = "-pooler" in host
+    cfg: dict = {
         "ENGINE": "django.db.backends.postgresql",
-        "NAME": (p.path or "/toko_seragam").lstrip("/"),
-        "USER": p.username or "",
-        "PASSWORD": p.password or "",
-        "HOST": p.hostname or "localhost",
+        "NAME": unquote((p.path or "/toko_seragam").lstrip("/")),
+        "USER": unquote(p.username or ""),
+        "PASSWORD": unquote(p.password or ""),
+        "HOST": host,
         "PORT": str(p.port or 5432),
+        # PgBouncer transaction poolers (Neon -pooler) work best with CONN_MAX_AGE=0.
+        "CONN_MAX_AGE": 0 if is_pooler else 60,
+        "CONN_HEALTH_CHECKS": True,
     }
+    if options:
+        cfg["OPTIONS"] = options
+    return cfg
 
 
 DATABASES = {
@@ -68,6 +95,7 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     "corsheaders.middleware.CorsMiddleware",
     "django.middleware.security.SecurityMiddleware",
+    "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -119,6 +147,28 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 MEDIA_URL = "media/"
 MEDIA_ROOT = BASE_DIR / "media"
 
+_use_cloudinary = bool(
+    os.environ.get("CLOUDINARY_URL", "").strip()
+    or (
+        os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
+        and os.environ.get("CLOUDINARY_API_KEY", "").strip()
+        and os.environ.get("CLOUDINARY_API_SECRET", "").strip()
+    )
+)
+
+STORAGES = {
+    "default": {
+        "BACKEND": (
+            "config.storage.CloudinaryMediaStorage"
+            if _use_cloudinary
+            else "django.core.files.storage.FileSystemStorage"
+        ),
+    },
+    "staticfiles": {
+        "BACKEND": "whitenoise.storage.CompressedStaticFilesStorage",
+    },
+}
+
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # Session & CSRF cookies — HttpOnly session cookie authenticated through the same-origin
@@ -138,6 +188,7 @@ CSRF_COOKIE_SECURE = not DEBUG
 
 # Transport security — only enforced in production (DEBUG=False).
 if not DEBUG:
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
     SECURE_SSL_REDIRECT = True
     SECURE_HSTS_SECONDS = 31_536_000  # 1 year
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
@@ -173,5 +224,16 @@ if DEBUG:
         )
     )
 else:
+    _render_origin = (
+        f"https://{os.environ.get('RENDER_EXTERNAL_HOSTNAME', '').strip()}"
+        if os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip()
+        else ""
+    )
     CORS_ALLOWED_ORIGINS = _cors_origins
-    CSRF_TRUSTED_ORIGINS = list(dict.fromkeys(_cors_origins + _extra_trusted_origins))
+    CSRF_TRUSTED_ORIGINS = list(
+        dict.fromkeys(
+            _cors_origins
+            + _extra_trusted_origins
+            + ([_render_origin] if _render_origin else [])
+        )
+    )

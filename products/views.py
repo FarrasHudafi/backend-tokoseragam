@@ -13,12 +13,12 @@ import mimetypes
 mimetypes.add_type("image/webp", ".webp")
 
 from django.db.models import Max, Q
-from django.http import FileResponse, HttpRequest, JsonResponse
+from django.http import FileResponse, HttpRequest, HttpResponseRedirect, JsonResponse
 from django.utils.text import slugify
 from PIL import Image as PILImage, UnidentifiedImageError
 
 from .models import Category, Product, ProductImage
-from .serializers import category_payload, product_payload
+from .serializers import category_payload, image_url, product_payload
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB
 
@@ -266,6 +266,14 @@ def product_image(request: HttpRequest, image_id: int):
     if not img or not img.image:
         return JsonResponse({"error": "Gambar tidak ditemukan."}, status=404)
     try:
+        external_url = img.image.url
+    except Exception:
+        external_url = ""
+    if external_url.startswith(("http://", "https://")):
+        response = HttpResponseRedirect(external_url)
+        response["Cache-Control"] = "public, max-age=86400"
+        return response
+    try:
         content_type, _ = mimetypes.guess_type(img.image.name)
         response = FileResponse(img.image, content_type=content_type or "application/octet-stream")
     except (FileNotFoundError, ValueError):
@@ -358,7 +366,7 @@ def admin_image_upload(request: HttpRequest, product_id: int):
     order = max(0, order)
 
     img = ProductImage.objects.create(product=product, color_name=color_name, image=upload, order=order)
-    return JsonResponse({"image": {"id": img.id, "colorName": img.color_name, "url": f"/api/products/images/{img.id}/", "order": img.order}}, status=201)
+    return JsonResponse({"image": {"id": img.id, "colorName": img.color_name, "url": image_url(img), "order": img.order}}, status=201)
 
 
 def admin_image_update(request: HttpRequest, image_id: int):
@@ -376,7 +384,7 @@ def admin_image_update(request: HttpRequest, image_id: int):
         o = _as_int(data.get("order"), img.order)
         img.order = max(0, o if o is not None else img.order)
     img.save()
-    return JsonResponse({"image": {"id": img.id, "colorName": img.color_name, "url": f"/api/products/images/{img.id}/", "order": img.order}})
+    return JsonResponse({"image": {"id": img.id, "colorName": img.color_name, "url": image_url(img), "order": img.order}})
 
 
 def admin_image_delete(request: HttpRequest, image_id: int):

@@ -1,13 +1,22 @@
 import json
+import re
 
-from django.contrib.auth import authenticate, login, logout as auth_logout
+from django.contrib.auth import (
+    authenticate,
+    login,
+    logout as auth_logout,
+    update_session_auth_hash,
+)
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
-from django.db.models import Q
+from django.core.validators import URLValidator, validate_email
+from django.db.models import Prefetch, Q
 from django.http import HttpRequest, JsonResponse
 from django.views.decorators.csrf import ensure_csrf_cookie
 
-from .models import User
+from orders.models import Order
+
+from .models import StoreSettings, User
 from .throttling import (
     LOGIN_LIMIT,
     LOGIN_WINDOW,
@@ -26,6 +35,13 @@ def _json_body(request: HttpRequest) -> dict:
         return {}
 
 
+def _split_name(full_name: str, fallback: str) -> tuple[str, str]:
+    parts = [p for p in full_name.strip().split() if p]
+    first = parts[0] if parts else fallback
+    last = " ".join(parts[1:]) if len(parts) > 1 else ""
+    return first[:150], last[:150]
+
+
 def _user_payload(user: User) -> dict:
     full = f"{user.first_name} {user.last_name}".strip()
     return {
@@ -35,6 +51,94 @@ def _user_payload(user: User) -> dict:
         "role": user.role,
         "isAdmin": user.is_admin(),
     }
+
+
+def _store_settings_payload(s: StoreSettings) -> dict:
+    return {
+        "name": s.name,
+        "tagline": s.tagline,
+        "whatsapp": s.whatsapp,
+        "whatsappDisplay": s.whatsapp_display,
+        "email": s.email,
+        "address": s.address,
+        "hours": s.hours,
+        "freeShippingMinQty": s.free_shipping_min_qty,
+        "bankInfo": s.bank_info,
+        "socials": {
+            "instagram": s.instagram,
+            "facebook": s.facebook,
+            "tiktok": s.tiktok,
+        },
+        "updatedAt": s.updated_at.isoformat() if s.updated_at else None,
+    }
+
+
+def _customer_payload(user: User) -> dict:
+    full = f"{user.first_name} {user.last_name}".strip()
+    orders = list(user.orders.all())
+    orders.sort(key=lambda o: o.created_at, reverse=True)
+
+    paid_count = 0
+    pending_count = 0
+    confirmed_count = 0
+    rejected_count = 0
+    total_spent = 0
+    total_pcs = 0
+
+    for o in orders:
+        if o.status == Order.Status.PAID:
+            paid_count += 1
+            total_spent += o.total
+        elif o.status == Order.Status.PENDING:
+            pending_count += 1
+        elif o.status == Order.Status.CONFIRMED:
+            confirmed_count += 1
+        elif o.status == Order.Status.REJECTED:
+            rejected_count += 1
+
+        if o.status != Order.Status.REJECTED:
+            total_pcs += sum(it.qty for it in o.items.all())
+
+    latest = orders[0] if orders else None
+
+    return {
+        "id": user.id,
+        "email": user.email or user.username,
+        "name": full or user.username,
+        "role": user.role,
+        "isAdmin": user.is_admin(),
+        "isActive": bool(user.is_active),
+        "dateJoined": user.date_joined.isoformat() if user.date_joined else None,
+        "lastLogin": user.last_login.isoformat() if user.last_login else None,
+        "orderCount": len(orders),
+        "paidCount": paid_count,
+        "pendingCount": pending_count,
+        "confirmedCount": confirmed_count,
+        "rejectedCount": rejected_count,
+        "totalSpent": total_spent,
+        "totalPcs": total_pcs,
+        "lastOrderAt": latest.created_at.isoformat() if latest else None,
+        "latestPhone": latest.telepon if latest else "",
+        "latestSchool": latest.sekolah if latest else "",
+        "latestAddress": latest.alamat if latest else "",
+        "recentOrders": [
+            {
+                "id": o.id,
+                "code": o.code,
+                "status": o.status,
+                "statusLabel": o.get_status_display(),
+                "total": o.total,
+                "ongkir": o.ongkir,
+                "createdAt": o.created_at.isoformat(),
+                "itemCount": sum(it.qty for it in o.items.all()),
+            }
+            for o in orders[:10]
+        ],
+    }
+
+
+def _is_admin(request: HttpRequest) -> bool:
+    return request.user.is_authenticated and request.user.is_admin()
 
 
 @ensure_csrf_cookie
@@ -67,17 +171,15 @@ def register(request: HttpRequest):
         validate_password(password)
     except ValidationError as exc:
         return JsonResponse({"error": " ".join(exc.messages)}, status=400)
-    # Anti-enumeration: the response must be identical whether or not the e-mail
-    # is already registered — including NOT starting a session here, because a
-    # Set-Cookie header on success would reveal which e-mails have an account.
-    # New users log in manually right after registering.
+    # Anti-enumeration: identical response whether or not e-mail exists.
     if not User.objects.filter(Q(email=email) | Q(username=email)).exists():
-        parts = [p for p in name.split() if p]
-        first = parts[0] if parts else email.split("@")[0]
-        last = " ".join(parts[1:]) if len(parts) > 1 else ""
-        # `username` is set to the e-mail; model.save() does not run form validators, so this is fine.
+        first, last = _split_name(name, email.split("@")[0])
         User.objects.create_user(
-            username=email, email=email, password=password, first_name=first, last_name=last,
+            username=email,
+            email=email,
+            password=password,
+            first_name=first,
+            last_name=last,
             role=User.Role.CUSTOMER,
         )
     return JsonResponse(
@@ -94,8 +196,6 @@ def login_view(request: HttpRequest):
     identifier = (data.get("email") or data.get("username") or "").strip().lower()
     password = data.get("password") or ""
 
-    # Keyed on the account identifier so brute-forcing one account is blocked
-    # even when the attacker rotates IPs; empty identifier falls back to IP.
     throttle_key = f"login:{identifier}" if identifier else f"login-ip:{client_ip(request)}"
     if is_throttled(throttle_key, LOGIN_LIMIT, LOGIN_WINDOW):
         return JsonResponse(
@@ -121,8 +221,249 @@ def logout_view(request: HttpRequest):
 
 @ensure_csrf_cookie
 def me(request: HttpRequest):
-    if request.method != "GET":
+    if request.method == "GET":
+        if not request.user.is_authenticated:
+            return JsonResponse({"error": "Not authenticated"}, status=401)
+        return JsonResponse({"user": _user_payload(request.user)})
+
+    if request.method == "PATCH":
+        if not request.user.is_authenticated:
+            return JsonResponse({"error": "Not authenticated"}, status=401)
+        data = _json_body(request)
+        name = str(data.get("name") or "").strip()
+        if not name:
+            return JsonResponse({"error": "Nama lengkap wajib diisi."}, status=400)
+        first, last = _split_name(name, request.user.username)
+        request.user.first_name = first
+        request.user.last_name = last
+        request.user.save(update_fields=["first_name", "last_name"])
+        return JsonResponse({"user": _user_payload(request.user)})
+
+    return JsonResponse({"error": "Method not allowed"}, status=405)
+
+
+def change_password(request: HttpRequest):
+    if request.method != "POST":
         return JsonResponse({"error": "Method not allowed"}, status=405)
     if not request.user.is_authenticated:
-        return JsonResponse({"error": "Not authenticated"}, status=401)
-    return JsonResponse({"user": _user_payload(request.user)})
+        return JsonResponse({"error": "Login diperlukan."}, status=401)
+
+    data = _json_body(request)
+    current = str(data.get("currentPassword") or "")
+    new_pw = str(data.get("newPassword") or "")
+
+    if not current or not request.user.check_password(current):
+        return JsonResponse({"error": "Password saat ini tidak sesuai."}, status=400)
+    if not new_pw:
+        return JsonResponse({"error": "Password baru wajib diisi."}, status=400)
+
+    try:
+        validate_password(new_pw, user=request.user)
+    except ValidationError as exc:
+        return JsonResponse({"error": " ".join(exc.messages)}, status=400)
+
+    request.user.set_password(new_pw)
+    request.user.save(update_fields=["password"])
+    update_session_auth_hash(request, request.user)
+    return JsonResponse({"ok": True, "message": "Password berhasil diperbarui."})
+
+
+# --------------------------------------------------------------------------- admin customers
+
+
+def admin_customers_list(request: HttpRequest):
+    if request.method != "GET":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+    if not _is_admin(request):
+        return JsonResponse({"error": "Hanya admin."}, status=403)
+
+    order_prefetch = Prefetch(
+        "orders",
+        queryset=Order.objects.prefetch_related("items").order_by("-created_at"),
+    )
+    users = list(User.objects.all().prefetch_related(order_prefetch).order_by("-date_joined"))
+    return JsonResponse(
+        {
+            "count": len(users),
+            "customers": [_customer_payload(u) for u in users],
+        }
+    )
+
+
+def admin_customer_update(request: HttpRequest, user_id: int):
+    if request.method != "PATCH":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+    if not _is_admin(request):
+        return JsonResponse({"error": "Hanya admin."}, status=403)
+
+    order_prefetch = Prefetch(
+        "orders",
+        queryset=Order.objects.prefetch_related("items").order_by("-created_at"),
+    )
+    target = User.objects.prefetch_related(order_prefetch).filter(id=user_id).first()
+    if not target:
+        return JsonResponse({"error": "Pengguna tidak ditemukan."}, status=404)
+
+    data = _json_body(request)
+    update_fields: list[str] = []
+
+    if "name" in data:
+        name = str(data.get("name") or "").strip()
+        if not name:
+            return JsonResponse({"error": "Nama pengguna tidak boleh kosong."}, status=400)
+        first, last = _split_name(name, target.username)
+        target.first_name = first
+        target.last_name = last
+        update_fields.extend(["first_name", "last_name"])
+
+    if "isActive" in data:
+        desired_active = bool(data.get("isActive"))
+        if target.id == request.user.id and not desired_active:
+            return JsonResponse(
+                {"error": "Anda tidak dapat menonaktifkan akun Anda sendiri."},
+                status=400,
+            )
+        if not desired_active and target.is_admin():
+            other_admins = User.objects.filter(
+                Q(role=User.Role.ADMIN) | Q(is_superuser=True),
+                is_active=True,
+            ).exclude(id=target.id)
+            if not other_admins.exists():
+                return JsonResponse(
+                    {"error": "Minimal harus ada satu akun admin yang aktif."},
+                    status=400,
+                )
+        target.is_active = desired_active
+        update_fields.append("is_active")
+
+    if "role" in data:
+        new_role = str(data.get("role") or "").strip().lower()
+        valid_roles = [r.value for r in User.Role]
+        if new_role not in valid_roles:
+            return JsonResponse({"error": "Peran tidak valid."}, status=400)
+        if target.id == request.user.id and new_role != User.Role.ADMIN:
+            return JsonResponse(
+                {"error": "Anda tidak dapat menurunkan peran admin Anda sendiri."},
+                status=400,
+            )
+        if target.is_superuser and new_role != User.Role.ADMIN:
+            return JsonResponse(
+                {"error": "Peran superuser tidak dapat diturunkan lewat panel ini."},
+                status=400,
+            )
+        if new_role != User.Role.ADMIN and target.is_admin():
+            other_admins = User.objects.filter(
+                Q(role=User.Role.ADMIN) | Q(is_superuser=True),
+                is_active=True,
+            ).exclude(id=target.id)
+            if not other_admins.exists():
+                return JsonResponse(
+                    {"error": "Minimal harus ada satu akun admin yang aktif."},
+                    status=400,
+                )
+        target.role = new_role
+        update_fields.append("role")
+
+    if update_fields:
+        target.save(update_fields=list(dict.fromkeys(update_fields)))
+
+    return JsonResponse({"customer": _customer_payload(target)})
+
+
+# --------------------------------------------------------------------------- store settings
+
+
+def store_settings_public(request: HttpRequest):
+    if request.method != "GET":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+    settings_obj = StoreSettings.get_solo()
+    return JsonResponse({"settings": _store_settings_payload(settings_obj)})
+
+
+def admin_store_settings(request: HttpRequest):
+    if not _is_admin(request):
+        return JsonResponse({"error": "Hanya admin."}, status=403)
+
+    settings_obj = StoreSettings.get_solo()
+
+    if request.method == "GET":
+        return JsonResponse({"settings": _store_settings_payload(settings_obj)})
+
+    if request.method != "PATCH":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    data = _json_body(request)
+
+    if "name" in data:
+        val = str(data.get("name") or "").strip()
+        if not val:
+            return JsonResponse({"error": "Nama toko wajib diisi."}, status=400)
+        settings_obj.name = val[:120]
+
+    if "tagline" in data:
+        settings_obj.tagline = str(data.get("tagline") or "").strip()[:160]
+
+    if "whatsapp" in data:
+        raw_wa = re.sub(r"\D", "", str(data.get("whatsapp") or ""))
+        if not raw_wa:
+            return JsonResponse({"error": "Nomor WhatsApp wajib diisi."}, status=400)
+        if raw_wa.startswith("0"):
+            raw_wa = "62" + raw_wa[1:]
+        elif not raw_wa.startswith("62"):
+            raw_wa = "62" + raw_wa
+        settings_obj.whatsapp = raw_wa[:32]
+        if "whatsappDisplay" not in data:
+            settings_obj.whatsapp_display = ("0" + raw_wa[2:])[:32]
+
+    if "whatsappDisplay" in data:
+        disp = str(data.get("whatsappDisplay") or "").strip()
+        if disp:
+            settings_obj.whatsapp_display = disp[:32]
+
+    if "email" in data:
+        em = str(data.get("email") or "").strip()
+        try:
+            validate_email(em)
+        except ValidationError:
+            return JsonResponse({"error": "Format email toko tidak valid."}, status=400)
+        settings_obj.email = em[:160]
+
+    if "address" in data:
+        addr = str(data.get("address") or "").strip()
+        if not addr:
+            return JsonResponse({"error": "Alamat toko wajib diisi."}, status=400)
+        settings_obj.address = addr
+
+    if "hours" in data:
+        settings_obj.hours = str(data.get("hours") or "").strip()[:160]
+
+    if "freeShippingMinQty" in data:
+        try:
+            qty = int(data.get("freeShippingMinQty"))
+        except (TypeError, ValueError):
+            return JsonResponse({"error": "Minimal qty gratis ongkir harus berupa angka."}, status=400)
+        if qty < 0 or qty > 10000:
+            return JsonResponse({"error": "Minimal qty harus antara 0 sampai 10.000."}, status=400)
+        settings_obj.free_shipping_min_qty = qty
+
+    if "bankInfo" in data:
+        settings_obj.bank_info = str(data.get("bankInfo") or "").strip()
+
+    socials = data.get("socials")
+    if isinstance(socials, dict):
+        url_validator = URLValidator(schemes=["http", "https"])
+        for field in ("instagram", "facebook", "tiktok"):
+            if field in socials:
+                raw_url = str(socials.get(field) or "").strip()
+                if raw_url:
+                    try:
+                        url_validator(raw_url)
+                    except ValidationError:
+                        return JsonResponse(
+                            {"error": f"URL {field.title()} harus diawali http:// atau https://."},
+                            status=400,
+                        )
+                setattr(settings_obj, field, raw_url[:240])
+
+    settings_obj.save()
+    return JsonResponse({"settings": _store_settings_payload(settings_obj)})

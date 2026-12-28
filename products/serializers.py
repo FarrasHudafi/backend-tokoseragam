@@ -11,6 +11,12 @@ IMAGE_URL_PREFIX = "/api/products/images"
 
 
 def image_url(image: ProductImage) -> str:
+    try:
+        raw = image.image.url if image.image else ""
+    except Exception:
+        raw = ""
+    if raw.startswith(("http://", "https://")):
+        return raw
     return f"{IMAGE_URL_PREFIX}/{image.id}/"
 
 
