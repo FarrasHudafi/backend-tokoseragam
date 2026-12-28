@@ -9,7 +9,12 @@ def health(request):
     return JsonResponse({"status": "ok"})
 
 
+def index(request):
+    return JsonResponse({"service": "Seragam Buah Hati API", "status": "ok"})
+
+
 urlpatterns = [
+    path("", index, name="index"),
     path("admin/", admin.site.urls),
     path("api/health", health, name="api_health"),
     # Alias tanpa prefix api/ untuk health-checker eksternal (mis. probe port lokal).

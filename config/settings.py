@@ -35,6 +35,14 @@ else:
     _render_host = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip()
     if _render_host and _render_host not in ALLOWED_HOSTS:
         ALLOWED_HOSTS.append(_render_host)
+    if os.environ.get("VERCEL"):
+        for _vh in (
+            ".vercel.app",
+            os.environ.get("VERCEL_URL", "").strip(),
+            os.environ.get("VERCEL_PROJECT_PRODUCTION_URL", "").strip(),
+        ):
+            if _vh and _vh not in ALLOWED_HOSTS:
+                ALLOWED_HOSTS.append(_vh)
 
 
 def _db_from_url(url: str) -> dict:
@@ -224,16 +232,12 @@ if DEBUG:
         )
     )
 else:
-    _render_origin = (
-        f"https://{os.environ.get('RENDER_EXTERNAL_HOSTNAME', '').strip()}"
-        if os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip()
-        else ""
-    )
+    _auto_origins = []
+    for _host_env in ("RENDER_EXTERNAL_HOSTNAME", "VERCEL_URL", "VERCEL_PROJECT_PRODUCTION_URL"):
+        _h = os.environ.get(_host_env, "").strip()
+        if _h:
+            _auto_origins.append(f"https://{_h}")
     CORS_ALLOWED_ORIGINS = _cors_origins
     CSRF_TRUSTED_ORIGINS = list(
-        dict.fromkeys(
-            _cors_origins
-            + _extra_trusted_origins
-            + ([_render_origin] if _render_origin else [])
-        )
+        dict.fromkeys(_cors_origins + _extra_trusted_origins + _auto_origins)
     )

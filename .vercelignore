@@ -1,0 +1,12 @@
+venv
+.venv
+.env
+media
+samples
+seed-assets
+*.log
+__pycache__
+*.pyc
+smoke_test.py
+test_api.py
+preview_wa.py
