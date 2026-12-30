@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 
 from django.conf import settings
@@ -11,24 +12,43 @@ from django.contrib.auth import (
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.core.validators import URLValidator, validate_email
-from django.db.models import Prefetch, Q
+from django.db import transaction
+from django.db.models import F, Prefetch, Q
 from django.http import HttpRequest, JsonResponse
+from django.utils import timezone
 from django.views.decorators.csrf import ensure_csrf_cookie
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token
 
 from orders.models import Order
 
-from .models import StoreSettings, User
+from .emails import (
+    OTP_EXPIRY_MINUTES,
+    OTP_MAX_ATTEMPTS,
+    OTP_RESEND_COOLDOWN_SECONDS,
+    cooldown_remaining_seconds,
+    is_email_verification_required,
+    issue_and_send_otp,
+    verify_otp_hash,
+)
+from .models import EmailVerificationCode, StoreSettings, User
 from .throttling import (
     LOGIN_LIMIT,
     LOGIN_WINDOW,
     REGISTER_LIMIT,
     REGISTER_WINDOW,
+    RESEND_OTP_IP_LIMIT,
+    RESEND_OTP_IP_WINDOW,
+    RESEND_OTP_LIMIT,
+    RESEND_OTP_WINDOW,
+    VERIFY_OTP_LIMIT,
+    VERIFY_OTP_WINDOW,
     client_ip,
     is_throttled,
     record_attempt,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _json_body(request: HttpRequest) -> dict:
@@ -53,6 +73,7 @@ def _user_payload(user: User) -> dict:
         "name": full or user.username,
         "role": user.role,
         "isAdmin": user.is_admin(),
+        "emailVerified": bool(user.email_verified),
     }
 
 
@@ -111,6 +132,7 @@ def _customer_payload(user: User) -> dict:
         "role": user.role,
         "isAdmin": user.is_admin(),
         "isActive": bool(user.is_active),
+        "emailVerified": bool(user.email_verified),
         "dateJoined": user.date_joined.isoformat() if user.date_joined else None,
         "lastLogin": user.last_login.isoformat() if user.last_login else None,
         "orderCount": len(orders),
@@ -154,7 +176,12 @@ def csrf_token_view(request: HttpRequest):
 def auth_config(request: HttpRequest):
     if request.method != "GET":
         return JsonResponse({"error": "Method not allowed"}, status=405)
-    return JsonResponse({"googleClientId": getattr(settings, "GOOGLE_CLIENT_ID", "")})
+    return JsonResponse(
+        {
+            "googleClientId": getattr(settings, "GOOGLE_CLIENT_ID", ""),
+            "emailVerificationRequired": is_email_verification_required(),
+        }
+    )
 
 
 def register(request: HttpRequest):
@@ -174,26 +201,209 @@ def register(request: HttpRequest):
     password = data.get("password") or ""
     name = (data.get("name") or "").strip()
 
-    if not email or "@" not in email:
+    try:
+        validate_email(email)
+    except ValidationError:
         return JsonResponse({"error": "Email tidak valid."}, status=400)
     try:
         validate_password(password)
     except ValidationError as exc:
         return JsonResponse({"error": " ".join(exc.messages)}, status=400)
-    # Anti-enumeration: identical response whether or not e-mail exists.
-    if not User.objects.filter(Q(email=email) | Q(username=email)).exists():
-        first, last = _split_name(name, email.split("@")[0])
-        User.objects.create_user(
-            username=email,
-            email=email,
-            password=password,
-            first_name=first,
-            last_name=last,
-            role=User.Role.CUSTOMER,
+
+    require_verify = is_email_verification_required()
+    existing = User.objects.filter(Q(email__iexact=email) | Q(username__iexact=email)).first()
+    first, last = _split_name(name, email.split("@")[0])
+
+    if existing is None:
+        try:
+            with transaction.atomic():
+                user = User.objects.create_user(
+                    username=email,
+                    email=email,
+                    password=password,
+                    first_name=first,
+                    last_name=last,
+                    role=User.Role.CUSTOMER,
+                    email_verified=not require_verify,
+                )
+                if require_verify:
+                    issue_and_send_otp(user)
+        except Exception:
+            logger.exception("Failed sending verification email during registration")
+            return JsonResponse(
+                {"error": "Gagal mengirim email verifikasi. Coba lagi beberapa saat."},
+                status=503,
+            )
+    elif require_verify and not existing.email_verified and existing.is_active and not existing.is_admin():
+        # Unverified customer restarting registration: refresh credentials & resend OTP if off cooldown.
+        existing.first_name = first
+        existing.last_name = last
+        existing.set_password(password)
+        existing.save(update_fields=["first_name", "last_name", "password"])
+        if cooldown_remaining_seconds(existing) == 0:
+            try:
+                issue_and_send_otp(existing)
+            except Exception:
+                logger.exception("Failed resending verification email on re-register")
+                return JsonResponse(
+                    {"error": "Gagal mengirim email verifikasi. Coba lagi beberapa saat."},
+                    status=503,
+                )
+    # Anti-enumeration: identical response whether or not a verified e-mail already exists.
+    if require_verify:
+        return JsonResponse(
+            {
+                "requiresVerification": True,
+                "email": email,
+                "expiresInMinutes": OTP_EXPIRY_MINUTES,
+                "cooldownSeconds": OTP_RESEND_COOLDOWN_SECONDS,
+                "message": "Kode verifikasi 6 digit telah dikirim ke email Anda. Cek kotak masuk atau folder Spam.",
+            },
+            status=200,
         )
     return JsonResponse(
-        {"message": "Pendaftaran diterima. Silakan login dengan email dan password Anda."},
+        {
+            "requiresVerification": False,
+            "message": "Pendaftaran diterima. Silakan login dengan email dan password Anda.",
+        },
         status=200,
+    )
+
+
+def verify_email_view(request: HttpRequest):
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    data = _json_body(request)
+    email = (data.get("email") or "").strip().lower()
+    raw_code = re.sub(r"\D", "", str(data.get("code") or ""))
+
+    try:
+        validate_email(email)
+    except ValidationError:
+        return JsonResponse({"error": "Email tidak valid."}, status=400)
+    if len(raw_code) != 6:
+        return JsonResponse({"error": "Masukkan kode verifikasi 6 digit."}, status=400)
+
+    ip_key = f"verify-ip:{client_ip(request)}"
+    email_key = f"verify-email:{email}"
+    if is_throttled(email_key, VERIFY_OTP_LIMIT, VERIFY_OTP_WINDOW) or is_throttled(
+        ip_key, VERIFY_OTP_LIMIT * 2, VERIFY_OTP_WINDOW
+    ):
+        return JsonResponse(
+            {"error": "Terlalu banyak percobaan verifikasi. Coba lagi dalam beberapa menit."},
+            status=429,
+        )
+
+    user = User.objects.filter(Q(email__iexact=email) | Q(username__iexact=email)).first()
+    if user is None or not user.is_active or user.email_verified:
+        record_attempt(email_key)
+        record_attempt(ip_key)
+        return JsonResponse(
+            {"error": "Kode verifikasi tidak valid atau sudah kedaluwarsa."},
+            status=400,
+        )
+
+    now = timezone.now()
+    otp = (
+        EmailVerificationCode.objects.filter(user=user, consumed_at__isnull=True)
+        .order_by("-created_at")
+        .first()
+    )
+    if otp is None or otp.expires_at <= now or otp.attempts >= OTP_MAX_ATTEMPTS:
+        record_attempt(email_key)
+        return JsonResponse(
+            {"error": "Kode verifikasi sudah kedaluwarsa. Silakan kirim ulang kode baru."},
+            status=400,
+        )
+
+    if not verify_otp_hash(user.id, raw_code, otp.code_hash):
+        EmailVerificationCode.objects.filter(pk=otp.pk).update(attempts=F("attempts") + 1)
+        otp.refresh_from_db(fields=["attempts"])
+        record_attempt(email_key)
+        record_attempt(ip_key)
+        remaining = max(0, OTP_MAX_ATTEMPTS - otp.attempts)
+        if remaining == 0:
+            otp.consumed_at = now
+            otp.save(update_fields=["consumed_at"])
+            return JsonResponse(
+                {"error": "Batas percobaan kode habis. Silakan kirim ulang kode baru."},
+                status=400,
+            )
+        return JsonResponse(
+            {"error": f"Kode verifikasi salah. Sisa percobaan: {remaining}."},
+            status=400,
+        )
+
+    with transaction.atomic():
+        otp.consumed_at = now
+        otp.save(update_fields=["consumed_at"])
+        EmailVerificationCode.objects.filter(
+            user=user, consumed_at__isnull=True
+        ).update(consumed_at=now)
+        user.email_verified = True
+        user.save(update_fields=["email_verified"])
+
+    login(request, user, backend="django.contrib.auth.backends.ModelBackend")
+    return JsonResponse(
+        {
+            "user": _user_payload(user),
+            "message": "Email berhasil diverifikasi.",
+        }
+    )
+
+
+def resend_verification_view(request: HttpRequest):
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    data = _json_body(request)
+    email = (data.get("email") or "").strip().lower()
+    try:
+        validate_email(email)
+    except ValidationError:
+        return JsonResponse({"error": "Email tidak valid."}, status=400)
+
+    ip_key = f"resend-ip:{client_ip(request)}"
+    email_key = f"resend-email:{email}"
+    if is_throttled(email_key, RESEND_OTP_LIMIT, RESEND_OTP_WINDOW) or is_throttled(
+        ip_key, RESEND_OTP_IP_LIMIT, RESEND_OTP_IP_WINDOW
+    ):
+        return JsonResponse(
+            {"error": "Terlalu banyak permintaan kirim ulang. Coba lagi nanti."},
+            status=429,
+        )
+
+    user = User.objects.filter(Q(email__iexact=email) | Q(username__iexact=email)).first()
+    if user is not None and user.is_active and not user.email_verified:
+        remaining = cooldown_remaining_seconds(user)
+        if remaining > 0:
+            return JsonResponse(
+                {
+                    "error": f"Tunggu {remaining} detik sebelum mengirim ulang kode.",
+                    "retryAfter": remaining,
+                },
+                status=429,
+            )
+        record_attempt(email_key)
+        record_attempt(ip_key)
+        try:
+            issue_and_send_otp(user)
+        except Exception:
+            logger.exception("Failed resending verification OTP")
+            return JsonResponse(
+                {"error": "Gagal mengirim email verifikasi. Coba lagi beberapa saat."},
+                status=503,
+            )
+    else:
+        record_attempt(ip_key)
+
+    return JsonResponse(
+        {
+            "ok": True,
+            "cooldownSeconds": OTP_RESEND_COOLDOWN_SECONDS,
+            "message": "Jika email terdaftar dan belum terverifikasi, kode baru telah dikirim.",
+        }
     )
 
 
@@ -216,6 +426,24 @@ def login_view(request: HttpRequest):
     if user is None:
         record_attempt(throttle_key)
         return JsonResponse({"error": "Email atau password salah."}, status=401)
+
+    if not user.email_verified and not user.is_admin():
+        remaining = cooldown_remaining_seconds(user)
+        if remaining == 0:
+            try:
+                issue_and_send_otp(user)
+                remaining = OTP_RESEND_COOLDOWN_SECONDS
+            except Exception:
+                logger.exception("Failed auto-sending OTP during unverified login attempt")
+        return JsonResponse(
+            {
+                "error": "Email Anda belum diverifikasi. Masukkan kode 6 digit yang dikirim ke email Anda.",
+                "code": "EMAIL_NOT_VERIFIED",
+                "email": user.email or user.username,
+                "cooldownSeconds": remaining,
+            },
+            status=403,
+        )
 
     login(request, user)
     return JsonResponse({"user": _user_payload(user)})
@@ -279,10 +507,19 @@ def google_login_view(request: HttpRequest):
                 {"error": "Akun Anda dinonaktifkan. Hubungi admin toko."},
                 status=403,
             )
+        update_fields: list[str] = []
         if not user.first_name and given:
             user.first_name = given[:150]
             user.last_name = family[:150]
-            user.save(update_fields=["first_name", "last_name"])
+            update_fields.extend(["first_name", "last_name"])
+        if not user.email_verified:
+            user.email_verified = True
+            update_fields.append("email_verified")
+            EmailVerificationCode.objects.filter(
+                user=user, consumed_at__isnull=True
+            ).update(consumed_at=timezone.now())
+        if update_fields:
+            user.save(update_fields=update_fields)
     else:
         user = User(
             username=email,
@@ -290,6 +527,7 @@ def google_login_view(request: HttpRequest):
             first_name=given[:150],
             last_name=family[:150],
             role=User.Role.CUSTOMER,
+            email_verified=True,
         )
         user.set_unusable_password()
         user.save()

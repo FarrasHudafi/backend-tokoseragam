@@ -1,11 +1,15 @@
 import json
+import re
+from datetime import timedelta
 from unittest.mock import patch
 
+from django.core import mail
 from django.test import Client, TestCase, override_settings
+from django.utils import timezone
 
 from orders.models import Order, OrderItem
 
-from .models import StoreSettings, User
+from .models import EmailVerificationCode, StoreSettings, User
 
 
 class AdminAccountsAndSettingsTests(TestCase):
@@ -267,3 +271,137 @@ class AdminAccountsAndSettingsTests(TestCase):
                 content_type="application/json",
             )
         self.assertEqual(invalid.status_code, 401)
+
+    @override_settings(
+        EMAIL_VERIFICATION_REQUIRED=True,
+        EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+    )
+    def test_email_otp_registration_verification_and_resend(self):
+        c = Client()
+        mail.outbox.clear()
+
+        # 1. Register creates unverified customer & sends 6-digit OTP email
+        reg = c.post(
+            "/api/auth/register",
+            data=json.dumps(
+                {
+                    "name": "Rina Putri",
+                    "email": "rina.otp@example.com",
+                    "password": "StrongPassword123!",
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(reg.status_code, 200)
+        self.assertTrue(reg.json()["requiresVerification"])
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["rina.otp@example.com"])
+
+        m = re.search(r"(\d{6})", mail.outbox[0].subject)
+        self.assertIsNotNone(m)
+        otp_code = m.group(1)
+
+        created = User.objects.get(email="rina.otp@example.com")
+        self.assertFalse(created.email_verified)
+
+        # 2. Unverified account is blocked from email/password login (403 EMAIL_NOT_VERIFIED)
+        blocked_login = c.post(
+            "/api/auth/login",
+            data=json.dumps(
+                {"email": "rina.otp@example.com", "password": "StrongPassword123!"}
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(blocked_login.status_code, 403)
+        self.assertEqual(blocked_login.json()["code"], "EMAIL_NOT_VERIFIED")
+        self.assertEqual(c.get("/api/auth/me").status_code, 401)
+
+        # 3. Resend blocked during 60s cooldown
+        too_soon = c.post(
+            "/api/auth/resend-verification",
+            data=json.dumps({"email": "rina.otp@example.com"}),
+            content_type="application/json",
+        )
+        self.assertEqual(too_soon.status_code, 429)
+        self.assertGreater(too_soon.json()["retryAfter"], 0)
+
+        # 4. Wrong OTP rejected & increments attempt counter
+        wrong_code = "000000" if otp_code != "000000" else "111111"
+        bad_verify = c.post(
+            "/api/auth/verify-email",
+            data=json.dumps({"email": "rina.otp@example.com", "code": wrong_code}),
+            content_type="application/json",
+        )
+        self.assertEqual(bad_verify.status_code, 400)
+        self.assertEqual(EmailVerificationCode.objects.get(user=created).attempts, 1)
+
+        # 5. Simulate cooldown elapsed -> resend issues a fresh OTP & invalidates old one
+        EmailVerificationCode.objects.filter(user=created).update(
+            created_at=timezone.now() - timedelta(seconds=65)
+        )
+        resent = c.post(
+            "/api/auth/resend-verification",
+            data=json.dumps({"email": "rina.otp@example.com"}),
+            content_type="application/json",
+        )
+        self.assertEqual(resent.status_code, 200)
+        self.assertEqual(len(mail.outbox), 2)
+        new_code = re.search(r"(\d{6})", mail.outbox[1].subject).group(1)
+
+        # Old code no longer accepted (unless identical by 1-in-1M chance)
+        if otp_code != new_code:
+            stale = c.post(
+                "/api/auth/verify-email",
+                data=json.dumps({"email": "rina.otp@example.com", "code": otp_code}),
+                content_type="application/json",
+            )
+            self.assertEqual(stale.status_code, 400)
+
+        # 6. Correct fresh OTP verifies email & logs customer in immediately
+        verified = c.post(
+            "/api/auth/verify-email",
+            data=json.dumps({"email": "rina.otp@example.com", "code": f"{new_code[:3]} {new_code[3:]}"}),
+            content_type="application/json",
+        )
+        self.assertEqual(verified.status_code, 200)
+        self.assertTrue(verified.json()["user"]["emailVerified"])
+        self.assertEqual(c.get("/api/auth/me").status_code, 200)
+
+        # 7. Replay of consumed OTP fails
+        replay = Client().post(
+            "/api/auth/verify-email",
+            data=json.dumps({"email": "rina.otp@example.com", "code": new_code}),
+            content_type="application/json",
+        )
+        self.assertEqual(replay.status_code, 400)
+
+    @override_settings(
+        EMAIL_VERIFICATION_REQUIRED=True,
+        EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+        GOOGLE_CLIENT_ID="test-google-client-id.apps.googleusercontent.com",
+    )
+    def test_google_login_auto_verifies_unverified_account(self):
+        unverified = User.objects.create_user(
+            username="dina.unv@gmail.com",
+            email="dina.unv@gmail.com",
+            password="StrongPassword123!",
+            role=User.Role.CUSTOMER,
+            email_verified=False,
+        )
+        c = Client()
+        with patch(
+            "accounts.views.id_token.verify_oauth2_token",
+            return_value={
+                "email": "dina.unv@gmail.com",
+                "email_verified": True,
+                "name": "Dina",
+            },
+        ):
+            res = c.post(
+                "/api/auth/google",
+                data=json.dumps({"credential": "valid-jwt"}),
+                content_type="application/json",
+            )
+        self.assertEqual(res.status_code, 200)
+        unverified.refresh_from_db()
+        self.assertTrue(unverified.email_verified)

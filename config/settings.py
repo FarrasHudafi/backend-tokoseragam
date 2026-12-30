@@ -197,6 +197,43 @@ CSRF_COOKIE_SECURE = not DEBUG
 # Google OAuth (Sign in with Google — Google Identity Services)
 GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
 
+# Email / SMTP (Gmail App Password or any standard SMTP provider)
+EMAIL_HOST = os.environ.get("EMAIL_HOST", "smtp.gmail.com").strip()
+EMAIL_PORT = int(os.environ.get("EMAIL_PORT", "587").strip() or "587")
+EMAIL_USE_TLS = os.environ.get("EMAIL_USE_TLS", "True").strip().lower() in ("1", "true", "yes")
+EMAIL_USE_SSL = os.environ.get("EMAIL_USE_SSL", "False").strip().lower() in ("1", "true", "yes")
+EMAIL_HOST_USER = os.environ.get("EMAIL_HOST_USER", "").strip()
+# Gmail App Passwords are displayed in 4-char groups with spaces; strip spaces safely.
+EMAIL_HOST_PASSWORD = os.environ.get("EMAIL_HOST_PASSWORD", "").replace(" ", "").strip()
+EMAIL_TIMEOUT = int(os.environ.get("EMAIL_TIMEOUT", "10").strip() or "10")
+
+_smtp_configured = bool(EMAIL_HOST_USER and EMAIL_HOST_PASSWORD)
+EMAIL_BACKEND = (
+    os.environ.get("EMAIL_BACKEND", "").strip()
+    or (
+        "django.core.mail.backends.smtp.EmailBackend"
+        if _smtp_configured
+        else "django.core.mail.backends.console.EmailBackend"
+    )
+)
+DEFAULT_FROM_EMAIL = (
+    os.environ.get("DEFAULT_FROM_EMAIL", "").strip()
+    or (
+        f"Seragam Buah Hati <{EMAIL_HOST_USER}>"
+        if EMAIL_HOST_USER
+        else "Seragam Buah Hati <no-reply@seragambuahhati.local>"
+    )
+)
+
+_verify_env = os.environ.get("EMAIL_VERIFICATION_REQUIRED", "").strip().lower()
+if _verify_env in ("1", "true", "yes"):
+    EMAIL_VERIFICATION_REQUIRED = True
+elif _verify_env in ("0", "false", "no"):
+    EMAIL_VERIFICATION_REQUIRED = False
+else:
+    # Auto-enable whenever SMTP credentials are configured (or in local DEBUG console mode).
+    EMAIL_VERIFICATION_REQUIRED = _smtp_configured or DEBUG
+
 # Transport security — only enforced in production (DEBUG=False).
 if not DEBUG:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")

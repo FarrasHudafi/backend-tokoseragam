@@ -6,6 +6,8 @@ urlpatterns = [
     path("csrf", views.csrf_token_view),
     path("config", views.auth_config),
     path("register", views.register),
+    path("verify-email", views.verify_email_view),
+    path("resend-verification", views.resend_verification_view),
     path("login", views.login_view),
     path("google", views.google_login_view),
     path("logout", views.logout_view),

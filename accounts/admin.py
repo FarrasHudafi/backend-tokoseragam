@@ -5,7 +5,8 @@ from .models import StoreSettings, User
 
 @admin.register(User)
 class UserAdmin(admin.ModelAdmin):
-    list_display = ("username", "email", "role", "is_active", "date_joined")
+    list_display = ("username", "email", "role", "email_verified", "is_active", "date_joined")
+    list_filter = ("role", "email_verified", "is_active")
     search_fields = ("username", "email", "first_name", "last_name")
     ordering = ("-date_joined",)
 

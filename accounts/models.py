@@ -10,9 +10,34 @@ class User(AbstractUser):
         ADMIN = "admin", "Admin"
 
     role = models.CharField(max_length=16, choices=Role.choices, default=Role.CUSTOMER)
+    email_verified = models.BooleanField(default=True)
 
     def is_admin(self) -> bool:
         return self.role == self.Role.ADMIN or bool(self.is_superuser)
+
+
+class EmailVerificationCode(models.Model):
+    """Single-use, hashed 6-digit OTP code for customer email verification."""
+
+    user = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name="verification_codes",
+    )
+    code_hash = models.CharField(max_length=64)
+    expires_at = models.DateTimeField()
+    attempts = models.PositiveSmallIntegerField(default=0)
+    consumed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["user", "-created_at"]),
+        ]
+        ordering = ["-created_at"]
+
+    def __str__(self) -> str:
+        return f"OTP({self.user_id}, consumed={bool(self.consumed_at)})"
 
 
 class StoreSettings(models.Model):

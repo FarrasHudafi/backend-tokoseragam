@@ -20,6 +20,14 @@ LOGIN_WINDOW = 300
 # Register: 10 registration attempts per hour, keyed on the client IP.
 REGISTER_LIMIT = 10
 REGISTER_WINDOW = 3600
+# Email OTP verification: 10 failed attempts per 10 minutes per email/IP.
+VERIFY_OTP_LIMIT = 10
+VERIFY_OTP_WINDOW = 600
+# Resend OTP: 4 resend requests per 15 minutes per email, 12 per hour per IP.
+RESEND_OTP_LIMIT = 4
+RESEND_OTP_WINDOW = 900
+RESEND_OTP_IP_LIMIT = 12
+RESEND_OTP_IP_WINDOW = 3600
 
 _lock = threading.Lock()
 _attempts: dict[str, deque] = defaultdict(deque)
