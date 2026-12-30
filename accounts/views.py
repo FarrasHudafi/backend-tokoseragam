@@ -1,6 +1,7 @@
 import json
 import re
 
+from django.conf import settings
 from django.contrib.auth import (
     authenticate,
     login,
@@ -13,6 +14,8 @@ from django.core.validators import URLValidator, validate_email
 from django.db.models import Prefetch, Q
 from django.http import HttpRequest, JsonResponse
 from django.views.decorators.csrf import ensure_csrf_cookie
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token
 
 from orders.models import Order
 
@@ -148,6 +151,12 @@ def csrf_token_view(request: HttpRequest):
     return JsonResponse({"ok": True})
 
 
+def auth_config(request: HttpRequest):
+    if request.method != "GET":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+    return JsonResponse({"googleClientId": getattr(settings, "GOOGLE_CLIENT_ID", "")})
+
+
 def register(request: HttpRequest):
     if request.method != "POST":
         return JsonResponse({"error": "Method not allowed"}, status=405)
@@ -209,6 +218,83 @@ def login_view(request: HttpRequest):
         return JsonResponse({"error": "Email atau password salah."}, status=401)
 
     login(request, user)
+    return JsonResponse({"user": _user_payload(user)})
+
+
+def google_login_view(request: HttpRequest):
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    client_id = getattr(settings, "GOOGLE_CLIENT_ID", "").strip()
+    if not client_id:
+        return JsonResponse(
+            {"error": "Login Google belum dikonfigurasi oleh admin."},
+            status=503,
+        )
+
+    throttle_key = f"google-login-ip:{client_ip(request)}"
+    if is_throttled(throttle_key, LOGIN_LIMIT * 3, LOGIN_WINDOW):
+        return JsonResponse(
+            {"error": "Terlalu banyak percobaan login. Coba lagi dalam beberapa menit."},
+            status=429,
+        )
+
+    data = _json_body(request)
+    credential = str(data.get("credential") or "").strip()
+    if not credential:
+        return JsonResponse({"error": "Token Google tidak ditemukan."}, status=400)
+
+    try:
+        idinfo = id_token.verify_oauth2_token(
+            credential,
+            google_requests.Request(),
+            client_id,
+        )
+    except Exception:
+        record_attempt(throttle_key)
+        return JsonResponse(
+            {"error": "Token Google tidak valid atau kedaluwarsa. Coba lagi."},
+            status=401,
+        )
+
+    email = str(idinfo.get("email") or "").strip().lower()
+    if not email or not idinfo.get("email_verified"):
+        return JsonResponse(
+            {"error": "Email Google Anda belum terverifikasi."},
+            status=400,
+        )
+
+    given = str(idinfo.get("given_name") or "").strip()
+    family = str(idinfo.get("family_name") or "").strip()
+    full_name = str(idinfo.get("name") or "").strip()
+    if not given and full_name:
+        given, family = _split_name(full_name, email.split("@")[0])
+    elif not given:
+        given = email.split("@")[0]
+
+    user = User.objects.filter(Q(email__iexact=email) | Q(username__iexact=email)).first()
+    if user is not None:
+        if not user.is_active:
+            return JsonResponse(
+                {"error": "Akun Anda dinonaktifkan. Hubungi admin toko."},
+                status=403,
+            )
+        if not user.first_name and given:
+            user.first_name = given[:150]
+            user.last_name = family[:150]
+            user.save(update_fields=["first_name", "last_name"])
+    else:
+        user = User(
+            username=email,
+            email=email,
+            first_name=given[:150],
+            last_name=family[:150],
+            role=User.Role.CUSTOMER,
+        )
+        user.set_unusable_password()
+        user.save()
+
+    login(request, user, backend="django.contrib.auth.backends.ModelBackend")
     return JsonResponse({"user": _user_payload(user)})
 
 

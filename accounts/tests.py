@@ -1,6 +1,7 @@
 import json
+from unittest.mock import patch
 
-from django.test import Client, TestCase
+from django.test import Client, TestCase, override_settings
 
 from orders.models import Order, OrderItem
 
@@ -191,3 +192,78 @@ class AdminAccountsAndSettingsTests(TestCase):
         first_order = orders_res.json()["orders"][0]
         self.assertEqual(first_order["userId"], self.customer.id)
         self.assertEqual(first_order["userEmail"], "budi@test.local")
+
+    @override_settings(GOOGLE_CLIENT_ID="test-google-client-id.apps.googleusercontent.com")
+    def test_google_login_flow_and_guards(self):
+        c = Client()
+
+        # Public config exposes Google Client ID
+        cfg = c.get("/api/auth/config")
+        self.assertEqual(cfg.status_code, 200)
+        self.assertEqual(
+            cfg.json()["googleClientId"],
+            "test-google-client-id.apps.googleusercontent.com",
+        )
+
+        # New customer created & signed in via verified Google token
+        with patch(
+            "accounts.views.id_token.verify_oauth2_token",
+            return_value={
+                "email": "siti.baru@gmail.com",
+                "email_verified": True,
+                "given_name": "Siti",
+                "family_name": "Rahma",
+                "name": "Siti Rahma",
+            },
+        ):
+            res = c.post(
+                "/api/auth/google",
+                data=json.dumps({"credential": "fake-valid-jwt"}),
+                content_type="application/json",
+            )
+        self.assertEqual(res.status_code, 200)
+        payload = res.json()["user"]
+        self.assertEqual(payload["email"], "siti.baru@gmail.com")
+        self.assertEqual(payload["name"], "Siti Rahma")
+        self.assertFalse(payload["isAdmin"])
+        self.assertEqual(c.get("/api/auth/me").status_code, 200)
+        created_user = User.objects.get(email="siti.baru@gmail.com")
+        self.assertFalse(created_user.has_usable_password())
+
+        # Unverified Google email rejected
+        with patch(
+            "accounts.views.id_token.verify_oauth2_token",
+            return_value={"email": "unverified@gmail.com", "email_verified": False},
+        ):
+            unv = Client().post(
+                "/api/auth/google",
+                data=json.dumps({"credential": "fake-unverified"}),
+                content_type="application/json",
+            )
+        self.assertEqual(unv.status_code, 400)
+
+        # Deactivated existing user cannot sign in via Google
+        self.customer.is_active = False
+        self.customer.save(update_fields=["is_active"])
+        with patch(
+            "accounts.views.id_token.verify_oauth2_token",
+            return_value={"email": "budi@test.local", "email_verified": True, "name": "Budi"},
+        ):
+            blocked = Client().post(
+                "/api/auth/google",
+                data=json.dumps({"credential": "fake-deactivated"}),
+                content_type="application/json",
+            )
+        self.assertEqual(blocked.status_code, 403)
+
+        # Invalid token rejected with 401
+        with patch(
+            "accounts.views.id_token.verify_oauth2_token",
+            side_effect=ValueError("Invalid token"),
+        ):
+            invalid = Client().post(
+                "/api/auth/google",
+                data=json.dumps({"credential": "bad-jwt"}),
+                content_type="application/json",
+            )
+        self.assertEqual(invalid.status_code, 401)

@@ -194,6 +194,9 @@ CSRF_COOKIE_HTTPONLY = False  # frontend reads `csrftoken` cookie to attach `X-C
 CSRF_COOKIE_SAMESITE = "Lax"
 CSRF_COOKIE_SECURE = not DEBUG
 
+# Google OAuth (Sign in with Google — Google Identity Services)
+GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+
 # Transport security — only enforced in production (DEBUG=False).
 if not DEBUG:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
