@@ -31,7 +31,7 @@ from .emails import (
     issue_and_send_otp,
     verify_otp_hash,
 )
-from .models import EmailVerificationCode, StoreSettings, User
+from .models import EmailVerificationCode, ShippingAddress, StoreSettings, User
 from .throttling import (
     LOGIN_LIMIT,
     LOGIN_WINDOW,
@@ -75,6 +75,25 @@ def _user_payload(user: User) -> dict:
         "isAdmin": user.is_admin(),
         "emailVerified": bool(user.email_verified),
     }
+
+
+def _address_payload(addr: ShippingAddress) -> dict:
+    return {
+        "id": addr.id,
+        "label": addr.label,
+        "nama": addr.nama,
+        "telepon": addr.telepon,
+        "sekolah": addr.sekolah,
+        "alamat": addr.alamat,
+        "isDefault": bool(addr.is_default),
+        "createdAt": addr.created_at.isoformat() if addr.created_at else None,
+        "updatedAt": addr.updated_at.isoformat() if addr.updated_at else None,
+    }
+
+
+def _user_addresses_payload(user: User) -> list[dict]:
+    qs = ShippingAddress.objects.filter(user=user).order_by("-is_default", "-updated_at")
+    return [_address_payload(a) for a in qs]
 
 
 def _store_settings_payload(s: StoreSettings) -> dict:
@@ -791,3 +810,171 @@ def admin_store_settings(request: HttpRequest):
 
     settings_obj.save()
     return JsonResponse({"settings": _store_settings_payload(settings_obj)})
+
+
+# --------------------------------------------------------------------------- saved shipping addresses
+
+MAX_SAVED_ADDRESSES = 20
+
+
+def addresses_collection(request: HttpRequest):
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Login diperlukan."}, status=401)
+
+    if request.method == "GET":
+        addresses = _user_addresses_payload(request.user)
+        fallback = None
+        if not addresses:
+            latest = (
+                Order.objects.filter(user=request.user)
+                .order_by("-created_at")
+                .first()
+            )
+            if latest and (latest.nama or latest.telepon or latest.alamat):
+                fallback = {
+                    "nama": latest.nama,
+                    "telepon": latest.telepon,
+                    "sekolah": latest.sekolah,
+                    "alamat": latest.alamat,
+                }
+        return JsonResponse(
+            {
+                "addresses": addresses,
+                "fallbackFromOrder": fallback,
+            }
+        )
+
+    if request.method == "POST":
+        existing_count = ShippingAddress.objects.filter(user=request.user).count()
+        if existing_count >= MAX_SAVED_ADDRESSES:
+            return JsonResponse(
+                {"error": f"Maksimal {MAX_SAVED_ADDRESSES} alamat tersimpan per akun."},
+                status=400,
+            )
+
+        data = _json_body(request)
+        label = (str(data.get("label") or "").strip() or "Rumah")[:40]
+        nama = str(data.get("nama") or "").strip()[:120]
+        telepon = str(data.get("telepon") or "").strip()[:32]
+        sekolah = str(data.get("sekolah") or "").strip()[:160]
+        alamat = str(data.get("alamat") or "").strip()
+
+        if not (nama and telepon and alamat):
+            return JsonResponse(
+                {"error": "Nama penerima, nomor HP, dan alamat wajib diisi."},
+                status=400,
+            )
+
+        want_default = bool(data.get("isDefault")) or existing_count == 0
+
+        with transaction.atomic():
+            if want_default:
+                ShippingAddress.objects.filter(user=request.user, is_default=True).update(
+                    is_default=False
+                )
+            addr = ShippingAddress.objects.create(
+                user=request.user,
+                label=label,
+                nama=nama,
+                telepon=telepon,
+                sekolah=sekolah,
+                alamat=alamat,
+                is_default=want_default,
+            )
+
+        return JsonResponse(
+            {
+                "address": _address_payload(addr),
+                "addresses": _user_addresses_payload(request.user),
+            },
+            status=201,
+        )
+
+    return JsonResponse({"error": "Method not allowed"}, status=405)
+
+
+def address_detail(request: HttpRequest, address_id: int):
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Login diperlukan."}, status=401)
+
+    addr = ShippingAddress.objects.filter(id=address_id, user=request.user).first()
+    if not addr:
+        return JsonResponse({"error": "Alamat tidak ditemukan."}, status=404)
+
+    if request.method == "PATCH":
+        data = _json_body(request)
+
+        if "label" in data:
+            addr.label = (str(data.get("label") or "").strip() or "Rumah")[:40]
+        if "nama" in data:
+            nama = str(data.get("nama") or "").strip()[:120]
+            if not nama:
+                return JsonResponse({"error": "Nama penerima wajib diisi."}, status=400)
+            addr.nama = nama
+        if "telepon" in data:
+            telepon = str(data.get("telepon") or "").strip()[:32]
+            if not telepon:
+                return JsonResponse({"error": "Nomor HP wajib diisi."}, status=400)
+            addr.telepon = telepon
+        if "sekolah" in data:
+            addr.sekolah = str(data.get("sekolah") or "").strip()[:160]
+        if "alamat" in data:
+            alamat = str(data.get("alamat") or "").strip()
+            if not alamat:
+                return JsonResponse({"error": "Alamat pengiriman wajib diisi."}, status=400)
+            addr.alamat = alamat
+
+        with transaction.atomic():
+            if "isDefault" in data:
+                want_default = bool(data.get("isDefault"))
+                if want_default:
+                    ShippingAddress.objects.filter(user=request.user, is_default=True).exclude(
+                        id=addr.id
+                    ).update(is_default=False)
+                    addr.is_default = True
+                else:
+                    other = (
+                        ShippingAddress.objects.filter(user=request.user)
+                        .exclude(id=addr.id)
+                        .order_by("-updated_at")
+                        .first()
+                    )
+                    if other is not None:
+                        addr.is_default = False
+                        if not ShippingAddress.objects.filter(
+                            user=request.user, is_default=True
+                        ).exclude(id=addr.id).exists():
+                            other.is_default = True
+                            other.save(update_fields=["is_default"])
+                    else:
+                        addr.is_default = True
+            addr.save()
+
+        return JsonResponse(
+            {
+                "address": _address_payload(addr),
+                "addresses": _user_addresses_payload(request.user),
+            }
+        )
+
+    if request.method == "DELETE":
+        was_default = bool(addr.is_default)
+        with transaction.atomic():
+            addr.delete()
+            if was_default:
+                replacement = (
+                    ShippingAddress.objects.filter(user=request.user)
+                    .order_by("-updated_at")
+                    .first()
+                )
+                if replacement is not None:
+                    replacement.is_default = True
+                    replacement.save(update_fields=["is_default"])
+        return JsonResponse(
+            {
+                "ok": True,
+                "addresses": _user_addresses_payload(request.user),
+            }
+        )
+
+    return JsonResponse({"error": "Method not allowed"}, status=405)

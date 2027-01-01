@@ -4,6 +4,8 @@ from datetime import datetime, timezone
 from django.db import transaction
 from django.http import HttpRequest, JsonResponse
 
+from accounts.models import ShippingAddress
+
 from .models import Order, OrderItem
 from .pricing import catalog_price
 
@@ -113,6 +115,10 @@ def create_order(request: HttpRequest):
     sekolah = str(data.get("sekolah") or "").strip()
     catatan = str(data.get("catatan") or "").strip()
 
+    save_address = bool(data.get("saveAddress"))
+    address_label = (str(data.get("addressLabel") or "").strip() or "Rumah")[:40]
+    set_default_address = bool(data.get("setDefaultAddress"))
+
     if item_error:
         return JsonResponse({"error": item_error}, status=400)
     if not items:
@@ -134,6 +140,38 @@ def create_order(request: HttpRequest):
         )
         for i in items:
             OrderItem.objects.create(order=order, **i)
+
+        if save_address:
+            existing_qs = ShippingAddress.objects.filter(user=request.user)
+            duplicate = existing_qs.filter(
+                nama=nama[:120],
+                telepon=telepon[:32],
+                sekolah=sekolah[:160],
+                alamat=alamat,
+            ).first()
+            has_any = existing_qs.exists()
+            want_default = set_default_address or not has_any
+
+            if duplicate is not None:
+                if want_default and not duplicate.is_default:
+                    existing_qs.filter(is_default=True).exclude(id=duplicate.id).update(
+                        is_default=False
+                    )
+                    duplicate.is_default = True
+                duplicate.label = address_label
+                duplicate.save(update_fields=["label", "is_default", "updated_at"])
+            elif existing_qs.count() < 20:
+                if want_default:
+                    existing_qs.filter(is_default=True).update(is_default=False)
+                ShippingAddress.objects.create(
+                    user=request.user,
+                    label=address_label,
+                    nama=nama[:120],
+                    telepon=telepon[:32],
+                    sekolah=sekolah[:160],
+                    alamat=alamat,
+                    is_default=want_default,
+                )
 
     return JsonResponse({"order": _order_payload(order)}, status=201)
 

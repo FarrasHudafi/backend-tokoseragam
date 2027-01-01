@@ -68,3 +68,30 @@ class StoreSettings(models.Model):
 
     def __str__(self) -> str:
         return self.name
+
+
+class ShippingAddress(models.Model):
+    """Saved shipping address belonging to a customer account."""
+
+    user = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name="shipping_addresses",
+    )
+    label = models.CharField(max_length=40, default="Rumah")
+    nama = models.CharField(max_length=120)
+    telepon = models.CharField(max_length=32)
+    sekolah = models.CharField(max_length=160, blank=True, default="")
+    alamat = models.TextField()
+    is_default = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["user", "-is_default", "-updated_at"]),
+        ]
+        ordering = ["-is_default", "-updated_at"]
+
+    def __str__(self) -> str:
+        return f"{self.label}: {self.nama} ({self.user_id})"

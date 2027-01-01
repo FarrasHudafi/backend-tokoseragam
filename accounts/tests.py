@@ -8,8 +8,9 @@ from django.test import Client, TestCase, override_settings
 from django.utils import timezone
 
 from orders.models import Order, OrderItem
+from products.models import Category, Product
 
-from .models import EmailVerificationCode, StoreSettings, User
+from .models import EmailVerificationCode, ShippingAddress, StoreSettings, User
 
 
 class AdminAccountsAndSettingsTests(TestCase):
@@ -405,3 +406,156 @@ class AdminAccountsAndSettingsTests(TestCase):
         self.assertEqual(res.status_code, 200)
         unverified.refresh_from_db()
         self.assertTrue(unverified.email_verified)
+
+    def test_shipping_addresses_crud_default_and_idor(self):
+        # Unauthenticated blocked
+        anon = Client()
+        self.assertEqual(anon.get("/api/auth/addresses/").status_code, 401)
+        self.assertEqual(
+            anon.post(
+                "/api/auth/addresses/",
+                data=json.dumps({"nama": "X", "telepon": "081", "alamat": "Jl. X"}),
+                content_type="application/json",
+            ).status_code,
+            401,
+        )
+
+        # Returning customer with no saved addresses receives fallback from latest order
+        cust = self._login("budi@test.local", "CustomerPassword123!")
+        empty_res = cust.get("/api/auth/addresses/")
+        self.assertEqual(empty_res.status_code, 200)
+        self.assertEqual(empty_res.json()["addresses"], [])
+        self.assertEqual(empty_res.json()["fallbackFromOrder"]["nama"], "Budi Santoso")
+        self.assertEqual(empty_res.json()["fallbackFromOrder"]["sekolah"], "SDN 1 Semarang")
+
+        # Validation rejects missing required fields
+        bad = cust.post(
+            "/api/auth/addresses/",
+            data=json.dumps({"label": "Rumah", "nama": "Budi", "telepon": "", "alamat": ""}),
+            content_type="application/json",
+        )
+        self.assertEqual(bad.status_code, 400)
+
+        # First created address is automatically marked default
+        a1_res = cust.post(
+            "/api/auth/addresses/",
+            data=json.dumps(
+                {
+                    "label": "Rumah",
+                    "nama": "Budi Santoso",
+                    "telepon": "081234567890",
+                    "sekolah": "SDN 1 Semarang",
+                    "alamat": "Jl. Pemuda No. 10",
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(a1_res.status_code, 201)
+        a1 = a1_res.json()["address"]
+        self.assertTrue(a1["isDefault"])
+
+        # Once at least one address exists, fallbackFromOrder is null
+        after_first = cust.get("/api/auth/addresses/")
+        self.assertEqual(len(after_first.json()["addresses"]), 1)
+        self.assertIsNone(after_first.json()["fallbackFromOrder"])
+
+        # Adding a second address with isDefault=True switches default cleanly
+        a2_res = cust.post(
+            "/api/auth/addresses/",
+            data=json.dumps(
+                {
+                    "label": "Sekolah",
+                    "nama": "Ibu Budi",
+                    "telepon": "081299998888",
+                    "sekolah": "SMPN 2 Semarang",
+                    "alamat": "Jl. Pandanaran No. 5",
+                    "isDefault": True,
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(a2_res.status_code, 201)
+        a2 = a2_res.json()["address"]
+        self.assertTrue(a2["isDefault"])
+        self.assertFalse(ShippingAddress.objects.get(id=a1["id"]).is_default)
+
+        # Another user cannot edit or delete customer's address (IDOR protection)
+        admin_client = self._login("admin@test.local", "AdminPassword123!")
+        self.assertEqual(
+            admin_client.patch(
+                f"/api/auth/addresses/{a1['id']}/",
+                data=json.dumps({"label": "Hacked"}),
+                content_type="application/json",
+            ).status_code,
+            404,
+        )
+        self.assertEqual(admin_client.delete(f"/api/auth/addresses/{a1['id']}/").status_code, 404)
+
+        # Patch updates fields and can promote a1 back to default
+        upd = cust.patch(
+            f"/api/auth/addresses/{a1['id']}/",
+            data=json.dumps({"label": "Rumah Utama", "isDefault": True}),
+            content_type="application/json",
+        )
+        self.assertEqual(upd.status_code, 200)
+        self.assertEqual(upd.json()["address"]["label"], "Rumah Utama")
+        self.assertTrue(upd.json()["address"]["isDefault"])
+        self.assertFalse(ShippingAddress.objects.get(id=a2["id"]).is_default)
+
+        # Deleting the default address promotes the remaining address to default
+        del_res = cust.delete(f"/api/auth/addresses/{a1['id']}/")
+        self.assertEqual(del_res.status_code, 200)
+        remaining = del_res.json()["addresses"]
+        self.assertEqual(len(remaining), 1)
+        self.assertEqual(remaining[0]["id"], a2["id"])
+        self.assertTrue(remaining[0]["isDefault"])
+
+    def test_create_order_save_address_and_deduplicate(self):
+        cat = Category.objects.create(slug="sd", name="Seragam SD")
+        Product.objects.create(
+            slug="kemeja-sd-test",
+            name="Kemeja SD Test",
+            category=cat,
+            price=78000,
+        )
+
+        cust = self._login("budi@test.local", "CustomerPassword123!")
+        payload = {
+            "nama": "Budi Santoso",
+            "telepon": "081234567890",
+            "sekolah": "SDN 1 Semarang",
+            "alamat": "Jl. Pemuda No. 10, Semarang",
+            "catatan": "Bordir nama Budi",
+            "saveAddress": True,
+            "addressLabel": "Rumah",
+            "setDefaultAddress": True,
+            "items": [
+                {
+                    "slug": "kemeja-sd-test",
+                    "name": "Kemeja SD Test",
+                    "color": "Putih",
+                    "size": "26",
+                    "qty": 2,
+                    "unit_price": 78000,
+                }
+            ],
+        }
+        r1 = cust.post(
+            "/api/orders/",
+            data=json.dumps(payload),
+            content_type="application/json",
+        )
+        self.assertEqual(r1.status_code, 201)
+        saved = list(ShippingAddress.objects.filter(user=self.customer))
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0].label, "Rumah")
+        self.assertTrue(saved[0].is_default)
+
+        # Second order with identical address deduplicates instead of creating a duplicate row
+        r2 = cust.post(
+            "/api/orders/",
+            data=json.dumps(payload),
+            content_type="application/json",
+        )
+        self.assertEqual(r2.status_code, 201)
+        self.assertEqual(ShippingAddress.objects.filter(user=self.customer).count(), 1)

@@ -13,6 +13,8 @@ urlpatterns = [
     path("logout", views.logout_view),
     path("me", views.me),
     path("change-password", views.change_password),
+    path("addresses/", views.addresses_collection),
+    path("addresses/<int:address_id>/", views.address_detail),
     path("store-settings", views.store_settings_public),
     path("admin/customers/", views.admin_customers_list),
     path("admin/customers/<int:user_id>/", views.admin_customer_update),
