@@ -6,6 +6,7 @@ Local development continues using Django's FileSystemStorage when unset.
 """
 import os
 import posixpath
+import secrets
 
 import cloudinary
 import cloudinary.uploader
@@ -50,7 +51,7 @@ class CloudinaryMediaStorage(Storage):
         parts = [p for p in norm.split("/") if p]
         filename = parts[-1] if parts else "image"
         stem, _ext = os.path.splitext(filename)
-        safe_stem = (slugify(stem) or "img")[:32]
+        safe_stem = f"{(slugify(stem) or 'img')[:23]}-{secrets.token_hex(4)}"
 
         sub = slugify(parts[-2])[:32] if len(parts) >= 2 else "products"
         folder = posixpath.join(self.folder_prefix, sub)

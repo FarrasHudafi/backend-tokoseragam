@@ -38,6 +38,12 @@ class Command(BaseCommand):
             default="",
             help="Folder aset seed (default: backend/seed-assets).",
         )
+        parser.add_argument(
+            "--refresh-images",
+            nargs="*",
+            default=None,
+            help="Ganti ulang gambar dari seed-assets untuk slug tertentu (atau semua jika kosong).",
+        )
 
     def handle(self, *args, **options):
         base_dir = Path(settings.BASE_DIR)
@@ -72,6 +78,10 @@ class Command(BaseCommand):
             cat_count += 1
         self.stdout.write(self.style.SUCCESS(f"Kategori: {cat_count}"))
 
+        refresh_opt = options["refresh_images"]
+        refresh_all = refresh_opt is not None and len(refresh_opt) == 0
+        refresh_slugs = set(refresh_opt or [])
+
         # --- Products ---------------------------------------------------
         prod_count = 0
         img_created = 0
@@ -102,12 +112,16 @@ class Command(BaseCommand):
             )
             prod_count += 1
 
+            should_refresh = refresh_all or (product.slug in refresh_slugs)
             # Add seed images only when the product has none yet (idempotent,
-            # preserves any images an admin uploaded later).
-            if product.images.exists():
+            # preserves any images an admin uploaded later) unless --refresh-images is passed.
+            if product.images.exists() and not should_refresh:
                 continue
 
+            old_images = list(product.images.all()) if should_refresh else []
+
             order = 0
+            created_for_product = 0
             for color_name, public_path in p.get("images", []):
                 src = asset_dir / public_path.lstrip("/")
                 if not src.exists():
@@ -120,9 +134,19 @@ class Command(BaseCommand):
                         img.image.save(basename, File(f), save=False)
                         img.save()
                     img_created += 1
+                    created_for_product += 1
                     order += 1
                 except Exception as exc:  # noqa: BLE001
                     self.stderr.write(self.style.WARNING(f"Gagal menyalin {public_path}: {exc}"))
+
+            if should_refresh and created_for_product > 0:
+                for old in old_images:
+                    try:
+                        if old.image:
+                            old.image.storage.delete(old.image.name)
+                    except Exception:
+                        pass
+                    old.delete()
 
         self.stdout.write(self.style.SUCCESS(f"Produk: {prod_count}"))
         self.stdout.write(self.style.SUCCESS(f"Gambar dibuat: {img_created}"))
